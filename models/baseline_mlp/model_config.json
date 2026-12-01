@@ -1,0 +1,10 @@
+{
+  "x_dim": 90,
+  "w_num_dim": 28,
+  "w_bin_dim": 4,
+  "hidden_dims": [
+    128,
+    64
+  ],
+  "dropout": 0.1
+}

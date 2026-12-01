@@ -1,0 +1,273 @@
+{
+  "version": "1.0",
+  "description": "Primary NSL-KDD99 inexpensive (X) vs expensive (W) feature grouping.",
+  "X": [
+    {
+      "name": "duration",
+      "type": "numerical",
+      "reason": "Basic connection duration"
+    },
+    {
+      "name": "protocol_type",
+      "type": "categorical",
+      "reason": "Basic protocol metadata"
+    },
+    {
+      "name": "service",
+      "type": "categorical",
+      "reason": "Connection service information"
+    },
+    {
+      "name": "flag",
+      "type": "categorical",
+      "reason": "Connection status"
+    },
+    {
+      "name": "src_bytes",
+      "type": "numerical",
+      "reason": "Source-to-destination bytes"
+    },
+    {
+      "name": "dst_bytes",
+      "type": "numerical",
+      "reason": "Destination-to-source bytes"
+    },
+    {
+      "name": "land",
+      "type": "binary",
+      "reason": "Basic connection indicator"
+    },
+    {
+      "name": "wrong_fragment",
+      "type": "numerical",
+      "reason": "Basic packet metadata"
+    },
+    {
+      "name": "urgent",
+      "type": "numerical",
+      "reason": "Basic packet metadata"
+    }
+  ],
+  "W": [
+    {
+      "name": "hot",
+      "type": "numerical",
+      "reason": "Application-level suspicious activity"
+    },
+    {
+      "name": "num_failed_logins",
+      "type": "numerical",
+      "reason": "Authentication monitoring"
+    },
+    {
+      "name": "logged_in",
+      "type": "binary",
+      "reason": "Authentication state"
+    },
+    {
+      "name": "num_compromised",
+      "type": "numerical",
+      "reason": "Compromise-related inspection"
+    },
+    {
+      "name": "root_shell",
+      "type": "binary",
+      "reason": "Privilege escalation monitoring"
+    },
+    {
+      "name": "su_attempted",
+      "type": "numerical",
+      "reason": "Privilege escalation monitoring"
+    },
+    {
+      "name": "num_root",
+      "type": "numerical",
+      "reason": "Root activity"
+    },
+    {
+      "name": "num_file_creations",
+      "type": "numerical",
+      "reason": "File-system activity"
+    },
+    {
+      "name": "num_shells",
+      "type": "numerical",
+      "reason": "Shell activity"
+    },
+    {
+      "name": "num_access_files",
+      "type": "numerical",
+      "reason": "Sensitive file access"
+    },
+    {
+      "name": "num_outbound_cmds",
+      "type": "numerical",
+      "reason": "Outbound command activity"
+    },
+    {
+      "name": "is_host_login",
+      "type": "binary",
+      "reason": "Host-level authentication"
+    },
+    {
+      "name": "is_guest_login",
+      "type": "binary",
+      "reason": "Guest authentication"
+    },
+    {
+      "name": "count",
+      "type": "numerical",
+      "reason": "Connection aggregation"
+    },
+    {
+      "name": "srv_count",
+      "type": "numerical",
+      "reason": "Service-level aggregation"
+    },
+    {
+      "name": "serror_rate",
+      "type": "numerical",
+      "reason": "Connection error statistics"
+    },
+    {
+      "name": "srv_serror_rate",
+      "type": "numerical",
+      "reason": "Service error statistics"
+    },
+    {
+      "name": "rerror_rate",
+      "type": "numerical",
+      "reason": "Connection rejection statistics"
+    },
+    {
+      "name": "srv_rerror_rate",
+      "type": "numerical",
+      "reason": "Service rejection statistics"
+    },
+    {
+      "name": "same_srv_rate",
+      "type": "numerical",
+      "reason": "Service consistency statistics"
+    },
+    {
+      "name": "diff_srv_rate",
+      "type": "numerical",
+      "reason": "Service diversity statistics"
+    },
+    {
+      "name": "srv_diff_host_rate",
+      "type": "numerical",
+      "reason": "Host diversity statistics"
+    },
+    {
+      "name": "dst_host_count",
+      "type": "numerical",
+      "reason": "Destination host aggregation"
+    },
+    {
+      "name": "dst_host_srv_count",
+      "type": "numerical",
+      "reason": "Destination service aggregation"
+    },
+    {
+      "name": "dst_host_same_srv_rate",
+      "type": "numerical",
+      "reason": "Destination service consistency"
+    },
+    {
+      "name": "dst_host_diff_srv_rate",
+      "type": "numerical",
+      "reason": "Destination service diversity"
+    },
+    {
+      "name": "dst_host_same_src_port_rate",
+      "type": "numerical",
+      "reason": "Source port statistics"
+    },
+    {
+      "name": "dst_host_srv_diff_host_rate",
+      "type": "numerical",
+      "reason": "Destination host diversity"
+    },
+    {
+      "name": "dst_host_serror_rate",
+      "type": "numerical",
+      "reason": "Destination error statistics"
+    },
+    {
+      "name": "dst_host_srv_serror_rate",
+      "type": "numerical",
+      "reason": "Destination service error statistics"
+    },
+    {
+      "name": "dst_host_rerror_rate",
+      "type": "numerical",
+      "reason": "Destination rejection statistics"
+    },
+    {
+      "name": "dst_host_srv_rerror_rate",
+      "type": "numerical",
+      "reason": "Destination service rejection statistics"
+    }
+  ],
+  "excluded": [
+    {
+      "name": "class",
+      "reason": "Attack label reserved for downstream evaluation"
+    },
+    {
+      "name": "difficulty_level",
+      "reason": "Dataset metadata, not a network measurement"
+    }
+  ],
+  "alternative_groupings": {
+    "minimal_header_only": {
+      "description": "Sensitivity analysis: only basic header/byte counts in X; move land, wrong_fragment, urgent to W.",
+      "X": [
+        "duration",
+        "protocol_type",
+        "service",
+        "flag",
+        "src_bytes",
+        "dst_bytes"
+      ],
+      "W": [
+        "land",
+        "wrong_fragment",
+        "urgent",
+        "hot",
+        "num_failed_logins",
+        "logged_in",
+        "num_compromised",
+        "root_shell",
+        "su_attempted",
+        "num_root",
+        "num_file_creations",
+        "num_shells",
+        "num_access_files",
+        "num_outbound_cmds",
+        "is_host_login",
+        "is_guest_login",
+        "count",
+        "srv_count",
+        "serror_rate",
+        "srv_serror_rate",
+        "rerror_rate",
+        "srv_rerror_rate",
+        "same_srv_rate",
+        "diff_srv_rate",
+        "srv_diff_host_rate",
+        "dst_host_count",
+        "dst_host_srv_count",
+        "dst_host_same_srv_rate",
+        "dst_host_diff_srv_rate",
+        "dst_host_same_src_port_rate",
+        "dst_host_srv_diff_host_rate",
+        "dst_host_serror_rate",
+        "dst_host_srv_serror_rate",
+        "dst_host_rerror_rate",
+        "dst_host_srv_rerror_rate"
+      ]
+    }
+  }
+}

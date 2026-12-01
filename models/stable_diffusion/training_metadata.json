@@ -1,0 +1,5 @@
+{
+  "training_time": 277.9493986000016,
+  "epochs_trained": 40,
+  "device": "cuda"
+}

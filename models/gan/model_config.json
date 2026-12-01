@@ -1,0 +1,16 @@
+{
+  "model_type": "gan",
+  "x_dim": 90,
+  "w_num_dim": 28,
+  "w_bin_dim": 4,
+  "noise_dim": 32,
+  "generator_dims": [
+    128,
+    128
+  ],
+  "discriminator_dims": [
+    128,
+    64
+  ],
+  "dropout": 0.2
+}

@@ -1,0 +1,16 @@
+{
+  "model_type": "unet_diffusion",
+  "x_dim": 90,
+  "w_num_dim": 28,
+  "w_bin_dim": 4,
+  "num_timesteps": 100,
+  "beta_schedule": "cosine",
+  "time_embed_dim": 32,
+  "hidden_dims": [
+    128,
+    64
+  ],
+  "dropout": 0.1,
+  "sampling_method": "ddpm",
+  "ddim_steps": 25
+}

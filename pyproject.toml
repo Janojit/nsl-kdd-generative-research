@@ -1,0 +1,39 @@
+[project]
+name = "nsl-kdd-generative-research"
+version = "0.1.0"
+description = "Generative AI-Assisted Expensive Feature Reconstruction for Network Intrusion Detection (NSL-KDD99)"
+readme = "README.md"
+authors = [
+    { name = "Janojit", email = "janojitchakraborty8303@gmail.com" }
+]
+requires-python = ">=3.10"
+dependencies = [
+    "joblib>=1.6.0",
+    "matplotlib>=3.10.9",
+    "numpy>=2.2.6",
+    "pandas>=2.3.3",
+    "plotly>=7.2.0",
+    "pytest>=9.2.0",
+    "pyyaml>=6.0.4",
+    "scikit-learn>=1.7.2",
+    "scipy>=1.15.3",
+    "seaborn>=0.13.2",
+    "streamlit>=1.65.0",
+    "torch>=2.6.0",
+    "torchaudio>=2.6.0",
+    "torchvision>=0.21.0",
+]
+
+[project.scripts]
+nsl-kdd-generative-research = "nsl_kdd_generative_research:main"
+
+[[tool.uv.index]]
+url = "https://download.pytorch.org/whl/cu124"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

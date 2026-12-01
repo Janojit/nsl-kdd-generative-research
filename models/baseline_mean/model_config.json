@@ -1,0 +1,5 @@
+{
+  "model": "mean_baseline",
+  "w_num_dim": 28,
+  "w_bin_dim": 4
+}

@@ -1,0 +1,64 @@
+# Training configuration for generative models and baselines
+# Supports "lightweight" (default for 4GB VRAM laptop GPUs) and "full" profiles.
+
+active_profile: "lightweight"
+
+general:
+  seed: 42
+  seeds_for_stats: [42, 123, 456]
+  device: "auto" # "auto", "cuda", or "cpu"
+  num_workers: 0 # 0 is safest on Windows
+  pin_memory: true
+  checkpoints_dir: "models"
+  experiments_dir: "experiments"
+
+profiles:
+  lightweight:
+    batch_size: 256
+    epochs: 40
+    early_stopping_patience: 8
+    lr_scheduler_patience: 4
+    lr_scheduler_factor: 0.5
+    gradient_clip_norm: 1.0
+    diffusion_eval_samples: 5
+    downstream_max_iter: 300
+
+  full:
+    batch_size: 512
+    epochs: 100
+    early_stopping_patience: 15
+    lr_scheduler_patience: 6
+    lr_scheduler_factor: 0.5
+    gradient_clip_norm: 1.0
+    diffusion_eval_samples: 20
+    downstream_max_iter: 1000
+
+optimizers:
+  vae:
+    lr: 0.001
+    weight_decay: 0.00001
+    kl_weight: 0.5
+    kl_annealing_epochs: 10
+  gan:
+    lr_g: 0.0002
+    lr_d: 0.0002
+    betas: [0.5, 0.999]
+    label_smoothing: 0.1
+    feature_matching_weight: 1.0
+  wgan:
+    lr_g: 0.0001
+    lr_c: 0.0001
+    betas: [0.0, 0.9]
+    critic_iterations: 5
+    gradient_penalty_weight: 10.0
+  unet_diffusion:
+    lr: 0.001
+    weight_decay: 0.00001
+  stable_diffusion:
+    autoencoder_epochs: 30
+    autoencoder_lr: 0.001
+    diffusion_lr: 0.001
+    weight_decay: 0.00001
+  mlp_baseline:
+    lr: 0.001
+    weight_decay: 0.00001

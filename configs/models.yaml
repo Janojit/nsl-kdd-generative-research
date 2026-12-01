@@ -1,0 +1,101 @@
+# Model architecture hyperparameters for lightweight and full profiles
+
+models:
+  vae:
+    lightweight:
+      latent_dim: 16
+      encoder_dims: [128, 64]
+      decoder_dims: [64, 128]
+      dropout: 0.1
+    full:
+      latent_dim: 32
+      encoder_dims: [256, 128, 64]
+      decoder_dims: [64, 128, 256]
+      dropout: 0.1
+
+  gan:
+    lightweight:
+      noise_dim: 32
+      generator_dims: [128, 128]
+      discriminator_dims: [128, 64]
+      dropout: 0.2
+    full:
+      noise_dim: 64
+      generator_dims: [256, 256, 128]
+      discriminator_dims: [256, 128, 64]
+      dropout: 0.2
+
+  wgan:
+    lightweight:
+      noise_dim: 32
+      generator_dims: [128, 128]
+      critic_dims: [128, 64]
+      dropout: 0.0
+    full:
+      noise_dim: 64
+      generator_dims: [256, 256, 128]
+      critic_dims: [256, 128, 64]
+      dropout: 0.0
+
+  unet_diffusion:
+    lightweight:
+      num_timesteps: 100
+      beta_schedule: "cosine" # "linear" or "cosine"
+      beta_start: 0.0001
+      beta_end: 0.02
+      time_embed_dim: 32
+      hidden_dims: [128, 64]
+      dropout: 0.1
+      sampling_method: "ddpm" # "ddpm" or "ddim"
+      ddim_steps: 25
+    full:
+      num_timesteps: 200
+      beta_schedule: "cosine"
+      beta_start: 0.0001
+      beta_end: 0.02
+      time_embed_dim: 64
+      hidden_dims: [256, 128, 64]
+      dropout: 0.1
+      sampling_method: "ddpm"
+      ddim_steps: 50
+
+  stable_diffusion:
+    lightweight:
+      latent_dim: 16
+      ae_encoder_dims: [64, 32]
+      ae_decoder_dims: [32, 64]
+      num_timesteps: 100
+      beta_schedule: "cosine"
+      beta_start: 0.0001
+      beta_end: 0.02
+      time_embed_dim: 32
+      denoiser_dims: [128, 64]
+      dropout: 0.1
+      sampling_method: "ddpm"
+      ddim_steps: 25
+    full:
+      latent_dim: 24
+      ae_encoder_dims: [128, 64]
+      ae_decoder_dims: [64, 128]
+      num_timesteps: 200
+      beta_schedule: "cosine"
+      beta_start: 0.0001
+      beta_end: 0.02
+      time_embed_dim: 64
+      denoiser_dims: [256, 128, 64]
+      dropout: 0.1
+      sampling_method: "ddpm"
+      ddim_steps: 50
+
+  baselines:
+    mlp:
+      hidden_dims: [128, 64]
+      dropout: 0.1
+    random_forest:
+      n_estimators: 50
+      max_depth: 16
+      n_jobs: -1
+    downstream_classifier:
+      n_estimators: 100
+      max_depth: 20
+      n_jobs: -1
