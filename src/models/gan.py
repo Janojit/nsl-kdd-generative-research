@@ -1,4 +1,4 @@
-"""Conditional GAN (CGAN) for P(W | X) generation."""
+"""Conditional GAN (CGAN) for P(W | C), where C contains X and Y generation."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from src.models.base import BaseConditionalGenerator
+from src.models.base import BaseConditionalGenerator, validation_energy
 from src.utils.checkpoint import load_checkpoint, save_checkpoint
 from src.utils.logger import get_logger
 
@@ -108,7 +108,7 @@ class ConditionalGAN(BaseConditionalGenerator):
         self.history: dict[str, list[float]] = {
             "d_loss": [],
             "g_loss": [],
-            "val_recon_mse": [],
+            "val_energy": [],
         }
         self.training_time: float = 0.0
 
@@ -118,7 +118,7 @@ class ConditionalGAN(BaseConditionalGenerator):
         opt_d = torch.optim.Adam(self.D.parameters(), lr=self.lr_d, betas=self.betas)
         bce = nn.BCEWithLogitsLoss()
 
-        best_val_mse = float("inf")
+        best_val_energy = float("inf")
         best_g_state: dict[str, Any] | None = None
         best_d_state: dict[str, Any] | None = None
 
@@ -163,31 +163,29 @@ class ConditionalGAN(BaseConditionalGenerator):
                 d_losses.append(d_loss.item())
                 g_losses.append(g_loss.item())
 
-            # Validation conditional reconstruction proxy
+            # Validation energy score in model units
             self.G.eval()
-            val_mses = []
+            val_scores = []
             with torch.no_grad():
                 for x_b, w_b in validation_loader:
                     x_b, w_b = x_b.to(self.device), w_b.to(self.device)
-                    z = torch.randn(x_b.shape[0], self.noise_dim, device=self.device)
-                    w_gen = self.G(x_b, z)
-                    val_mses.append(nn.functional.mse_loss(w_gen, w_b).item())
+                    val_scores.append(validation_energy(self.G, x_b, w_b, self.noise_dim, self.w_num_dim).item())
 
             mean_d = float(np.mean(d_losses))
             mean_g = float(np.mean(g_losses))
-            mean_val = float(np.mean(val_mses))
+            mean_val = float(np.mean(val_scores))
             self.history["d_loss"].append(mean_d)
             self.history["g_loss"].append(mean_g)
-            self.history["val_recon_mse"].append(mean_val)
+            self.history["val_energy"].append(mean_val)
 
-            if mean_val < best_val_mse:
-                best_val_mse = mean_val
+            if mean_val < best_val_energy:
+                best_val_energy = mean_val
                 best_g_state = {k: v.cpu().clone() for k, v in self.G.state_dict().items()}
                 best_d_state = {k: v.cpu().clone() for k, v in self.D.state_dict().items()}
 
             if epoch % 5 == 0 or epoch == 1:
                 logger.info(
-                    "CGAN Epoch %02d/%02d | D=%.4f | G=%.4f | val_mse=%.4f",
+                    "CGAN Epoch %02d/%02d | D=%.4f | G=%.4f | val_energy=%.4f",
                     epoch, self.epochs, mean_d, mean_g, mean_val,
                 )
 
@@ -201,7 +199,7 @@ class ConditionalGAN(BaseConditionalGenerator):
         return self.history
 
     @torch.no_grad()
-    def generate(self, X: np.ndarray, num_samples: int = 1, batch_size: int = 2048) -> np.ndarray:
+    def generate(self, X: np.ndarray, num_samples: int = 1, batch_size: int = 2048, generator: torch.Generator | None = None) -> np.ndarray:
         self.G.eval()
         x_tensor = torch.as_tensor(X, dtype=torch.float32)
         n = x_tensor.shape[0]
@@ -211,7 +209,7 @@ class ConditionalGAN(BaseConditionalGenerator):
             outs = []
             for start in range(0, n, batch_size):
                 xb = x_tensor[start : start + batch_size].to(self.device)
-                z = torch.randn(xb.shape[0], self.noise_dim, device=self.device)
+                z = torch.randn(xb.shape[0], self.noise_dim, device=self.device, generator=generator)
                 outs.append(self.G(xb, z).cpu().numpy())
             all_samples.append(np.vstack(outs).astype(np.float32))
 

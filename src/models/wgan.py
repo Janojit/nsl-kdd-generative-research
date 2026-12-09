@@ -1,4 +1,4 @@
-"""Conditional Wasserstein GAN with Gradient Penalty (WGAN-GP) for P(W | X) generation."""
+"""Conditional Wasserstein GAN with Gradient Penalty (WGAN-GP) for P(W | C), where C contains X and Y generation."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from src.models.base import BaseConditionalGenerator
+from src.models.base import BaseConditionalGenerator, validation_energy
 from src.utils.checkpoint import load_checkpoint, save_checkpoint
 from src.utils.logger import get_logger
 
@@ -106,7 +106,7 @@ class ConditionalWGANGP(BaseConditionalGenerator):
             "generator_loss": [],
             "wasserstein_est": [],
             "gradient_penalty": [],
-            "val_recon_mse": [],
+            "val_energy": [],
         }
         self.training_time: float = 0.0
 
@@ -131,16 +131,17 @@ class ConditionalWGANGP(BaseConditionalGenerator):
         opt_g = torch.optim.Adam(self.G.parameters(), lr=self.lr_g, betas=self.betas)
         opt_c = torch.optim.Adam(self.C.parameters(), lr=self.lr_c, betas=self.betas)
 
-        best_val_mse = float("inf")
+        best_val_energy = float("inf")
         best_g_state: dict[str, Any] | None = None
         best_c_state: dict[str, Any] | None = None
+        critic_steps = 0
 
         for epoch in range(1, self.epochs + 1):
             self.G.train()
             self.C.train()
             c_losses, g_losses, w_ests, gps = [], [], [], []
 
-            for step, (x_b, w_b) in enumerate(train_loader):
+            for x_b, w_b in train_loader:
                 x_b, w_b = x_b.to(self.device), w_b.to(self.device)
                 bsz = x_b.shape[0]
 
@@ -155,13 +156,14 @@ class ConditionalWGANGP(BaseConditionalGenerator):
                 c_loss = -w_est + self.gp_weight * gp
                 c_loss.backward()
                 opt_c.step()
+                critic_steps += 1
 
                 c_losses.append(c_loss.item())
                 w_ests.append(w_est.item())
                 gps.append(gp.item())
 
                 # Generator update every critic_iterations steps
-                if (step + 1) % self.critic_iterations == 0:
+                if critic_steps % self.critic_iterations == 0:
                     opt_g.zero_grad()
                     z = torch.randn(bsz, self.noise_dim, device=self.device)
                     w_gen = self.G(x_b, z)
@@ -171,33 +173,32 @@ class ConditionalWGANGP(BaseConditionalGenerator):
                     g_losses.append(g_loss.item())
 
             self.G.eval()
-            val_mses = []
+            val_scores = []
             with torch.no_grad():
                 for x_b, w_b in validation_loader:
                     x_b, w_b = x_b.to(self.device), w_b.to(self.device)
-                    z = torch.randn(x_b.shape[0], self.noise_dim, device=self.device)
-                    val_mses.append(nn.functional.mse_loss(self.G(x_b, z), w_b).item())
+                    val_scores.append(validation_energy(self.G, x_b, w_b, self.noise_dim, self.w_num_dim).item())
 
             mean_c = float(np.mean(c_losses))
             mean_g = float(np.mean(g_losses)) if g_losses else 0.0
             mean_w = float(np.mean(w_ests))
             mean_gp = float(np.mean(gps))
-            mean_val = float(np.mean(val_mses))
+            mean_val = float(np.mean(val_scores))
 
             self.history["critic_loss"].append(mean_c)
             self.history["generator_loss"].append(mean_g)
             self.history["wasserstein_est"].append(mean_w)
             self.history["gradient_penalty"].append(mean_gp)
-            self.history["val_recon_mse"].append(mean_val)
+            self.history["val_energy"].append(mean_val)
 
-            if mean_val < best_val_mse:
-                best_val_mse = mean_val
+            if mean_val < best_val_energy:
+                best_val_energy = mean_val
                 best_g_state = {k: v.cpu().clone() for k, v in self.G.state_dict().items()}
                 best_c_state = {k: v.cpu().clone() for k, v in self.C.state_dict().items()}
 
             if epoch % 5 == 0 or epoch == 1:
                 logger.info(
-                    "WGAN-GP Epoch %02d/%02d | C=%.4f | G=%.4f | W_est=%.4f | GP=%.4f | val_mse=%.4f",
+                    "WGAN-GP Epoch %02d/%02d | C=%.4f | G=%.4f | W_est=%.4f | GP=%.4f | val_energy=%.4f",
                     epoch, self.epochs, mean_c, mean_g, mean_w, mean_gp, mean_val,
                 )
 
@@ -211,7 +212,7 @@ class ConditionalWGANGP(BaseConditionalGenerator):
         return self.history
 
     @torch.no_grad()
-    def generate(self, X: np.ndarray, num_samples: int = 1, batch_size: int = 2048) -> np.ndarray:
+    def generate(self, X: np.ndarray, num_samples: int = 1, batch_size: int = 2048, generator: torch.Generator | None = None) -> np.ndarray:
         self.G.eval()
         x_tensor = torch.as_tensor(X, dtype=torch.float32)
         n = x_tensor.shape[0]
@@ -221,7 +222,7 @@ class ConditionalWGANGP(BaseConditionalGenerator):
             outs = []
             for start in range(0, n, batch_size):
                 xb = x_tensor[start : start + batch_size].to(self.device)
-                z = torch.randn(xb.shape[0], self.noise_dim, device=self.device)
+                z = torch.randn(xb.shape[0], self.noise_dim, device=self.device, generator=generator)
                 outs.append(self.G(xb, z).cpu().numpy())
             all_samples.append(np.vstack(outs).astype(np.float32))
 

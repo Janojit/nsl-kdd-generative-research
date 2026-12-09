@@ -1,44 +1,15 @@
-# Data configuration for NSL-KDD99 Expensive Feature Reconstruction
-
 dataset:
-  raw_dir: "NSL-KDD99"
-  train_file: "KDDTrain+.txt"
-  test_file: "KDDTest+.txt"
-  train_20pct_file: "KDDTrain+_20Percent.txt"
-  test_21_file: "KDDTest-21.txt"
+  raw_dir: NSL-KDD99
+  train_file: KDDTrain+.txt
+  test_file: KDDTest+.txt
+  expected_rows: [125973, 22544]
 
-outputs:
-  data_dir: "data"
-  train_dir: "data/train"
-  test_dir: "data/test"
-  processed_dir: "data/processed"
-  feature_mapping_path: "data/feature_mapping.json"
-  preprocessing_metadata_path: "data/preprocessing_metadata.json"
-  preprocessor_path: "data/processed/preprocessors.joblib"
+splits:
+  seeds: [42, 123, 2026, 3407, 7777]
+  test_size: 0.20
+  validation_size: 0.20
 
 preprocessing:
-  validation_split: 0.15
-  random_seed: 42
-  numerical_scaler: "standard"        # "standard" or "minmax"
+  numerical_scaler: standard
   log1p_skewed_features: true
   skewness_threshold: 2.0
-  handle_unknown_categories: "ignore" # OneHotEncoder handle_unknown
-  clip_rates_to_unit_interval: true   # Clip rate features to [0, 1] on inverse transform
-
-# Known NSL-KDD rate features bounded in [0, 1]
-rate_features:
-  - "serror_rate"
-  - "srv_serror_rate"
-  - "rerror_rate"
-  - "srv_rerror_rate"
-  - "same_srv_rate"
-  - "diff_srv_rate"
-  - "srv_diff_host_rate"
-  - "dst_host_same_srv_rate"
-  - "dst_host_diff_srv_rate"
-  - "dst_host_same_src_port_rate"
-  - "dst_host_srv_diff_host_rate"
-  - "dst_host_serror_rate"
-  - "dst_host_srv_serror_rate"
-  - "dst_host_rerror_rate"
-  - "dst_host_srv_rerror_rate"

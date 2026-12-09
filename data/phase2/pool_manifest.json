@@ -1,0 +1,64 @@
+{
+  "input_hashes": {
+    "KDDTrain+.txt": "44e12a6362806809fd33a7cfc486696379f5719c569dc929485a1fa68eae10e2",
+    "KDDTest+.txt": "95e6a286c720e7b5c27f56131918124e9278c4b410e9ee7c4f11e0439ffddaab"
+  },
+  "source_counts": {
+    "KDDTrain+.txt": 125973,
+    "KDDTest+.txt": 22544
+  },
+  "exact_records": {
+    "groups": 147907,
+    "duplicate_groups": 610,
+    "duplicate_rows_beyond_first": 610,
+    "rows_in_duplicate_groups": 1220,
+    "groups_crossing_original_files": 610
+  },
+  "modelling_records": {
+    "groups": 120628,
+    "duplicate_groups": 10162,
+    "duplicate_rows_beyond_first": 27889,
+    "rows_in_duplicate_groups": 38051,
+    "groups_crossing_original_files": 2984
+  },
+  "deduplication": "Keep all rows. Group on exact retained (X,Y,W).",
+  "su_attempted_values": [
+    0,
+    1,
+    2
+  ],
+  "split_ids": [
+    "split_01",
+    "split_02",
+    "split_03",
+    "split_04",
+    "split_05"
+  ],
+  "configuration": {
+    "dataset": {
+      "raw_dir": "NSL-KDD99",
+      "train_file": "KDDTrain+.txt",
+      "test_file": "KDDTest+.txt",
+      "expected_rows": [
+        125973,
+        22544
+      ]
+    },
+    "splits": {
+      "seeds": [
+        42,
+        123,
+        2026,
+        3407,
+        7777
+      ],
+      "test_size": 0.2,
+      "validation_size": 0.2
+    },
+    "preprocessing": {
+      "numerical_scaler": "standard",
+      "log1p_skewed_features": true,
+      "skewness_threshold": 2.0
+    }
+  }
+}

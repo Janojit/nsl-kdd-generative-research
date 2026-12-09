@@ -1,281 +1,436 @@
-"""Full evaluation pipeline for all generative models and baselines.
-
-Run via:
-    uv run python -m src.evaluation.evaluate
-"""
+"""Evaluate complete Phase 2 holdouts and aggregate matched split metrics."""
 
 from __future__ import annotations
 
-import json
-import time
+import argparse
+from itertools import combinations
 from pathlib import Path
-from typing import Any
+import os
+import time
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
+import torch
+from filelock import FileLock
 
-from src.data.preprocessing import TabularPreprocessor
-from src.evaluation.metrics import evaluate_reconstruction
-from src.evaluation.statistical_tests import paired_mae_comparison
-from src.evaluation.visualization import (
-    plot_correlation_heatmaps,
-    plot_distribution_and_scatter,
-    plot_downstream_ids,
-    plot_model_comparison,
+from src.data.feature_split import BINARY, RATES, W_FEATURES, fingerprint, read_json, read_partition, write_json
+from src.evaluation.calibration import (
+    COVERAGE_LEVELS, brier_score, energy_pairs, energy_score, row_statistics, uniform_distances,
 )
 from src.inference.predict import (
-    AVAILABLE_MODEL_NAMES,
-    MODEL_DISPLAY_NAMES,
-    is_model_available,
-    load_trained_model,
+    AVAILABLE_MODEL_NAMES, POINT_MODELS, is_model_available, load_trained_model, resolve_selection, run_paths,
 )
-from src.utils.config import load_all_configs, resolve_path
-from src.utils.logger import get_logger
-from src.utils.seed import set_seed
+from src.utils.config import load_yaml_config
 
-logger = get_logger(__name__)
+CLASSES = ("overall", "normal", "attack")
+PIT_POINTS = np.linspace(0, 1, 101)
+BINARY_MASK = np.isin(W_FEATURES, BINARY)
+RATE_MASK = np.isin(W_FEATURES, RATES)
+GRID = np.where(RATE_MASK, 100, 1)
 
-STOCHASTIC_MODELS = {"vae", "gan", "wgan", "unet_diffusion", "stable_diffusion"}
+
+def save_npz(path, **arrays):
+    temporary = path.with_suffix(".tmp.npz")
+    np.savez_compressed(temporary, **arrays)
+    os.replace(temporary, path)
 
 
-def _evaluate_downstream_classifier(
-    x_train_feat: np.ndarray,
-    y_train: np.ndarray,
-    x_test_feat: np.ndarray,
-    y_test: np.ndarray,
-    n_estimators: int,
-    max_depth: int,
-    seed: int,
-) -> dict[str, float]:
-    clf = RandomForestClassifier(
-        n_estimators=n_estimators,
-        max_depth=max_depth,
-        n_jobs=-1,
-        random_state=seed,
-    )
-    clf.fit(x_train_feat, y_train)
-    y_pred = clf.predict(x_test_feat)
-    y_prob = clf.predict_proba(x_test_feat)[:, 1]
+def categories(y, x, cuts):
+    duration = x.duration.to_numpy()
+    levels = {"overall": np.ones(len(y), dtype=bool), "normal": y == 0, "attack": y == 1}
+    strata = {f"protocol={p}": x.protocol_type.to_numpy() == p for p in sorted(x.protocol_type.unique())}
+    strata["duration=0"] = duration == 0
+    bounds = [0, *cuts, np.inf]
+    for lo, hi in zip(bounds[:-1], bounds[1:]):
+        strata[f"duration=({lo:g},{hi:g}]"] = (duration > lo) & (duration <= hi)
+    levels.update(strata)
+    levels.update({f"{group}/{name}": mask & levels[group] for name, mask in strata.items()
+                   for group in ("normal", "attack")})
+    return levels
+
+
+def is_current_final(root, split_id, model, target_draws=None):
+    path = root / "manifests" / split_id / f"{model}.json"
+    if not path.exists() or not is_model_available(model, split_id):
+        return False
+    record = read_json(path)
+    split_path, model_path, _ = run_paths(split_id)
+    training = read_json(model_path / model / "run.json")
+    split = read_json(split_path / "manifest.json")
+    return (record["status"] == "complete" and not record["pilot"]
+            and record["n_test_rows"] == split["partitions"]["test"]["n_rows"]
+            and (model in POINT_MODELS or record["n_draws"] >= 100)
+            and (target_draws is None or model in POINT_MODELS or record["n_draws"] == target_draws)
+            and record["training"] == training and record["preprocessor_hash"] == split["preprocessor_hash"])
+
+
+def benchmark_sampler(model, split_path, cfg):
+    x, y, w, _ = read_partition(split_path, "val")
+    count = min(len(x), cfg["diffusion_validation_rows"])
+    ids = np.random.default_rng(cfg["sampling_seed"]).choice(len(x), count, replace=False)
+    c = model.preprocessor.condition(x.iloc[ids], y[ids])
+    truth = w.iloc[ids].to_numpy(dtype=np.float32)
+    draw_count = cfg["diffusion_validation_draws"]
+    pairs = energy_pairs(draw_count, cfg["energy_pairs"], cfg["pair_seed"])
+    candidates = [("ddpm", model.model.num_timesteps)] + [
+        ("ddim", step) for step in cfg["diffusion_ddim_candidates"] if 1 < step < model.model.num_timesteps
+    ]
+    results = []
+    for method, steps in candidates:
+        model.model.sampling_method = method
+        if method == "ddim":
+            model.model.ddim_steps = steps
+        started = time.perf_counter()
+        samples, _ = model.sample(c, draw_count, cfg["sampling_seed"], cfg["draw_chunk"], cfg["inference_batch"])
+        score = float(energy_score(samples, truth, model.preprocessor.raw_scale, pairs).mean())
+        results.append({"method": method, "steps": steps, "seconds": time.perf_counter() - started,
+                        "energy_score": score, "n_rows": count, "n_draws": draw_count})
+    # Pick the fastest candidate within 5% of the best validation score.
+    limit = 1.05 * min(record["energy_score"] for record in results)
+    chosen = min((record for record in results if record["energy_score"] <= limit), key=lambda row: row["seconds"])
+    model.model.sampling_method = chosen["method"]
+    if chosen["method"] == "ddim":
+        model.model.ddim_steps = chosen["steps"]
+    return chosen, results
+
+
+def marginal_chunk(samples, y, size):
+    """Exact histograms on the documented count/rate support and Pearson sufficient statistics."""
+    codes = np.rint(samples * GRID).astype(np.int32)
+    hist = np.zeros((3, len(W_FEATURES), size), dtype=np.int64)
+    moments = np.zeros((3, len(W_FEATURES) + 1, len(W_FEATURES) + 1), dtype=np.float64)
+    for i, label in enumerate((None, 0, 1)):
+        mask = slice(None) if label is None else y == label
+        subset = codes[mask].reshape(-1, len(W_FEATURES))
+        x = np.empty((len(subset), len(W_FEATURES) + 1), dtype=np.float64)
+        x[:, 0] = 1
+        x[:, 1:] = subset / GRID
+        for j in range(len(W_FEATURES)):
+            hist[i, j] = np.bincount(subset[:, j], minlength=size)
+        moments[i] = x.T @ x
+    return hist, moments
+
+
+def correlation(moments):
+    n = moments[0, 0]
+    cov = moments[1:, 1:] / n - np.outer(moments[0, 1:] / n, moments[0, 1:] / n)
+    sd = np.sqrt(np.maximum(cov.diagonal(), 0))
+    norms = np.outer(sd, sd)
+    return np.divide(cov, norms, out=np.full_like(cov, np.nan), where=norms > 0)
+
+
+def marginal_metrics(actual, generated):
+    a = actual / actual.sum(axis=1, keepdims=True)
+    g = generated / generated.sum(axis=1, keepdims=True)
+    diff = np.abs(np.cumsum(a - g, axis=1))
+    support = np.arange(a.shape[1]) / GRID[:, None]
+    ma, mg = (a * support).sum(axis=1), (g * support).sum(axis=1)
     return {
-        "accuracy": float(accuracy_score(y_test, y_pred)),
-        "precision": float(precision_score(y_test, y_pred, zero_division=0)),
-        "recall": float(recall_score(y_test, y_pred, zero_division=0)),
-        "f1": float(f1_score(y_test, y_pred, zero_division=0)),
-        "roc_auc": float(roc_auc_score(y_test, y_prob)),
+        "marginal_ks": diff.max(axis=1),
+        "marginal_w1": diff[:, :-1].sum(axis=1) / GRID,
+        "marginal_actual_mean": ma, "marginal_generated_mean": mg,
+        "marginal_actual_variance": (a * (support - ma[:, None]) ** 2).sum(axis=1),
+        "marginal_generated_variance": (g * (support - mg[:, None]) ** 2).sum(axis=1),
     }
 
 
-def evaluate_all() -> dict[str, Any]:
-    """Run reconstruction, distributional, sampling, and downstream IDS evaluation."""
-    cfgs = load_all_configs()
-    data_cfg = cfgs["data"]
-    train_cfg = cfgs["training"]
-    models_cfg = cfgs["models"]
-
-    profile_name = train_cfg["active_profile"]
-    profile = train_cfg["profiles"][profile_name]
-    seed = train_cfg["general"]["seed"]
-    set_seed(seed)
-
-    processed_dir = resolve_path(data_cfg["outputs"]["processed_dir"])
-    train_dir = resolve_path(data_cfg["outputs"]["train_dir"])
-    test_dir = resolve_path(data_cfg["outputs"]["test_dir"])
-    ckpt_dir = resolve_path(train_cfg["general"]["checkpoints_dir"])
-    exp_dir = resolve_path(train_cfg["general"]["experiments_dir"])
-    results_dir = exp_dir / "results"
-    metrics_dir = exp_dir / "metrics"
-    plots_dir = exp_dir / "plots"
-    results_dir.mkdir(parents=True, exist_ok=True)
-    metrics_dir.mkdir(parents=True, exist_ok=True)
-    plots_dir.mkdir(parents=True, exist_ok=True)
-
-    preprocessor = TabularPreprocessor.load(resolve_path(data_cfg["outputs"]["preprocessor_path"]))
-    x_train = np.load(processed_dir / "X_train.npy")
-    w_train = np.load(processed_dir / "W_train.npy")
-    x_test = np.load(processed_dir / "X_test.npy")
-    w_test_df = pd.read_csv(test_dir / "W_test.csv")
-
-    meta_train = pd.read_csv(train_dir / "metadata_train.csv")
-    meta_test = pd.read_csv(test_dir / "metadata_test.csv")
-    y_train = meta_train["attack_binary"].to_numpy()
-    y_test = meta_test["attack_binary"].to_numpy()
-
-    ds_cfg = models_cfg["models"]["baselines"]["downstream_classifier"]
-    n_samples = profile["diffusion_eval_samples"]
-
-    comparison_rows: list[dict[str, Any]] = []
-    per_feature_all: dict[str, Any] = {}
-    w_gen_for_plots: dict[str, pd.DataFrame] = {}
-    generated_test_arrays: dict[str, np.ndarray] = {}
-    downstream_rows: list[dict[str, Any]] = []
-
-    # Downstream: X only and X + actual W
-    logger.info("Evaluating downstream IDS: X only...")
-    ds_x_only = _evaluate_downstream_classifier(
-        x_train, y_train, x_test, y_test, ds_cfg["n_estimators"], ds_cfg["max_depth"], seed
-    )
-    downstream_rows.append({"feature_set": "X only", **ds_x_only})
-
-    logger.info("Evaluating downstream IDS: X + actual W...")
-    ds_x_actual_w = _evaluate_downstream_classifier(
-        np.hstack([x_train, w_train]),
-        y_train,
-        np.hstack([x_test, preprocessor.transform_W(w_test_df)]),
-        y_test,
-        ds_cfg["n_estimators"],
-        ds_cfg["max_depth"],
-        seed,
-    )
-    downstream_rows.append({"feature_set": "X + actual W", **ds_x_actual_w})
-
-    # Evaluate every available model
-    for model_name in AVAILABLE_MODEL_NAMES:
-        if not is_model_available(model_name, ckpt_dir):
-            logger.warning("Skipping %s (checkpoint not found).", model_name)
+def describe_rows(rows, observed, x, y, prep, generated, gen_moments, cfg, stochastic):
+    levels = categories(y, x, prep.duration_cuts)
+    constant = prep.raw_scale == 0
+    data, curves, corr = [], [], []
+    if stochastic:
+        actual, act_moments = marginal_chunk(observed[:, None], y, generated.shape[-1])
+    for group, keep in levels.items():
+        n = int(keep.sum())
+        sparse = n < cfg["sparse_group_size"]
+        if n == 0 or (not stochastic and group not in CLASSES):
             continue
+        point = rows["mean"][keep]
+        truth = observed[keep]
 
-        logger.info("Evaluating model: %s", model_name)
-        model = load_trained_model(model_name, ckpt_dir, device_pref=train_cfg["general"]["device"])
+        def row(feature, metric, value, train_constant=False):
+            data.append({"class_group": group, "feature": feature, "metric": metric,
+                         "value": float(value), "n_rows": n, "train_constant": bool(train_constant),
+                         "sparse": bool(sparse)})
 
-        # Training time from metadata if available
-        train_time = float("nan")
-        meta_path = ckpt_dir / model_name / "training_metadata.json"
-        if meta_path.exists():
-            with meta_path.open("r", encoding="utf-8") as f:
-                train_time = float(json.load(f).get("training_time", float("nan")))
-        elif hasattr(model, "training_time"):
-            train_time = float(getattr(model, "training_time", float("nan")))
+        squared = (point - truth) ** 2
+        mse = squared.mean(axis=0, dtype=np.float64)
+        variance = truth.var(axis=0, dtype=np.float64)
+        r2 = 1 - np.divide(mse, variance, out=np.full_like(mse, np.nan), where=variance > 0)
+        scores = {"rmse": np.sqrt(mse), "mae": np.abs(point-truth).mean(axis=0), "mse": mse, "r2": r2}
+        brier = np.full(len(W_FEATURES), np.nan)
+        brier[BINARY_MASK] = brier_score(point[:, BINARY_MASK], truth[:, BINARY_MASK])
+        scores["brier"] = brier
+        if stochastic:
+            pit = rows["pit"][keep]
+            pit_ks, pit_w1 = uniform_distances(pit)
+            coverage = rows["covered90"][keep].mean(axis=0)
+            crps = np.where(BINARY_MASK, np.nan, rows["crps"][keep].mean(axis=0))
+            denom = np.where(constant, np.nan, prep.raw_scale)
+            scores.update({
+                "pit_ks": pit_ks, "pit_w1": pit_w1, "crps": crps, "crps_normalized": crps / denom,
+                "coverage90": coverage, "coverage90_error": coverage - 0.90,
+                "coverage90_abs_error": np.abs(coverage - 0.90),
+                "width90_mean": rows["width90"][keep].mean(axis=0),
+                "width90_normalized": rows["width90"][keep].mean(axis=0) / denom,
+                "width90_median": np.median(rows["width90"][keep], axis=0),
+                "interval_score90": rows["interval_score90"][keep].mean(axis=0),
+                "interval_score90_normalized": rows["interval_score90"][keep].mean(axis=0) / denom,
+            })
+            group_coverage = {level: rows[f"covered{level}"][keep].mean(axis=0) for level in COVERAGE_LEVELS}
+            row("__joint__", "energy_score", rows["energy"][keep].mean())
+            if group in CLASSES:
+                k = CLASSES.index(group)
+                scores.update(marginal_metrics(actual[k], generated[k]))
+                a, g = correlation(act_moments[k]), correlation(gen_moments[k])
+                diff = np.abs(a - g)[np.triu_indices(len(W_FEATURES), k=1)]
+                if np.isfinite(diff).any():
+                    row("__joint__", "marginal_correlation_mae", np.nanmean(diff))
+                for j, l in combinations(range(len(W_FEATURES)), 2):
+                    corr.append((group, W_FEATURES[j], W_FEATURES[l], a[j, l], g[j, l], n))
+        for metric, values in scores.items():
+            for j, name in enumerate(W_FEATURES):
+                if (metric in ("crps", "crps_normalized") and BINARY_MASK[j]) or (metric == "brier" and not BINARY_MASK[j]):
+                    continue
+                row(name, metric, values[j], constant[j])
+            applicable = ~constant & np.isfinite(values)
+            if applicable.any() and metric not in ("mse", "mae", "rmse", "width90_mean", "width90_median",
+                                                     "interval_score90", "crps", "marginal_w1"):
+                if not metric.startswith("marginal_") or metric == "marginal_ks":
+                    row("__macro__", metric, values[applicable].mean())
+        if stochastic:
+            for j, name in enumerate(W_FEATURES):
+                if group not in CLASSES:
+                    continue  # Stratum-specific scores and PIT arrays remain available.
+                hist, edges = np.histogram(pit[:, j], bins=cfg["histogram_bins"], range=(0, 1))
+                cdf = np.searchsorted(np.sort(pit[:, j]), PIT_POINTS, side="right") / n
+                curves.extend((group, name, "pit_histogram", t, count/n, count)
+                              for t, count in zip((edges[:-1] + edges[1:]) / 2, hist))
+                curves.extend((group, name, "pit_cdf", t, v, n) for t, v in zip(PIT_POINTS, cdf))
+                curves.extend((group, name, "coverage", level/100, coverage[j], n)
+                              for level, coverage in group_coverage.items())
+                if BINARY_MASK[j]:
+                    bins = np.minimum((point[:, j] * cfg["reliability_bins"]).astype(int), cfg["reliability_bins"] - 1)
+                    for bin_id in np.unique(bins):
+                        mask = bins == bin_id
+                        curves.append((group, name, "reliability", point[mask, j].mean(), truth[mask, j].mean(), int(mask.sum())))
+    metrics = pd.DataFrame(data)
+    normal_attack = metrics[metrics.class_group.isin(("normal", "attack"))]
+    balanced = normal_attack.groupby(["feature", "metric"], as_index=False).agg(
+        value=("value", "mean"), n_defined=("value", "count"), n_rows=("n_rows", "sum"),
+        train_constant=("train_constant", "first"), sparse=("sparse", "max"),
+    )
+    balanced.loc[balanced.n_defined != 2, "value"] = np.nan
+    balanced["class_group"] = "class_balanced"
+    metrics = pd.concat([metrics, balanced.drop(columns="n_defined")], ignore_index=True)
+    return (metrics, pd.DataFrame(curves, columns=["class_group", "feature", "curve", "x", "y", "count"]),
+            pd.DataFrame(corr, columns=["class_group", "feature_a", "feature_b", "actual", "generated", "n_rows"]))
 
-        # Single-draw generation for distributional fidelity & inference timing
-        t0 = time.perf_counter()
-        w_gen_single = model.generate(x_test, num_samples=1)
-        inf_time = time.perf_counter() - t0
 
-        # Multi-sample conditional evaluation for stochastic models
-        sampling_std = 0.0
-        coverage_90 = float("nan")
-        if model_name in STOCHASTIC_MODELS and n_samples > 1:
-            w_samples = model.generate(x_test, num_samples=n_samples)
-            # Compute sampling std and 90% interval coverage in original scale
-            sample_dfs = [preprocessor.inverse_transform_W(w_samples[s], threshold_binary=False) for s in range(n_samples)]
-            stacked = np.stack([df.to_numpy() for df in sample_dfs], axis=0)
-            sampling_std = float(np.mean(np.std(stacked, axis=0)))
-            lo = np.percentile(stacked, 5, axis=0)
-            hi = np.percentile(stacked, 95, axis=0)
-            w_true_np = w_test_df.to_numpy()
-            coverage_90 = float(np.mean((w_true_np >= lo) & (w_true_np <= hi)))
-            w_gen_agg = np.mean(w_samples, axis=0)
-        else:
-            w_gen_agg = w_gen_single
-
-        w_pred_df = preprocessor.inverse_transform_W(w_gen_agg, threshold_binary=True)
-        w_prob_df = preprocessor.inverse_transform_W(w_gen_agg, threshold_binary=False)
-        w_dist_df = preprocessor.inverse_transform_W(w_gen_single, threshold_binary=True)
-
-        metrics = evaluate_reconstruction(
-            w_true_df=w_test_df,
-            w_pred_df=w_pred_df,
-            w_pred_probs_df=w_prob_df,
-            w_numerical=preprocessor.w_numerical,
-            w_binary=preprocessor.w_binary,
-        )
-        # Use single-draw for distributional metrics if stochastic (avoids mean-collapse bias)
-        if model_name in STOCHASTIC_MODELS:
-            dist_metrics = evaluate_reconstruction(
-                w_true_df=w_test_df,
-                w_pred_df=w_dist_df,
-                w_pred_probs_df=None,
-                w_numerical=preprocessor.w_numerical,
-                w_binary=preprocessor.w_binary,
-            )
-            for k in (
-                "wasserstein_distance",
-                "ks_statistic",
-                "js_divergence",
-                "mean_diff",
-                "var_diff",
-                "corr_matrix_frobenius_diff",
-            ):
-                metrics["overall"][k] = dist_metrics["overall"][k]
-
-        row = {
-            "model": model_name,
-            "display_name": MODEL_DISPLAY_NAMES.get(model_name, model_name),
-            **metrics["overall"],
-            "sampling_std": sampling_std,
-            "interval_coverage_90": coverage_90,
-            "training_time": train_time,
-            "inference_time": inf_time,
-        }
-        comparison_rows.append(row)
-        per_feature_all[model_name] = {
-            "numerical": metrics["per_feature_numerical"],
-            "binary": metrics["per_feature_binary"],
-            "distributional": metrics["per_feature_distributional"],
-        }
-        w_gen_for_plots[model_name] = w_dist_df
-        generated_test_arrays[model_name] = w_pred_df.to_numpy()
-
-        # Downstream IDS: train on (X_train + generated W_train), test on (X_test + generated W_test)
-        if model_name not in ("baseline_mean", "baseline_median"):
-            logger.info("Evaluating downstream IDS for %s...", model_name)
-            w_gen_train = model.generate(x_train, num_samples=1)
-            ds_res = _evaluate_downstream_classifier(
-                np.hstack([x_train, w_gen_train]),
-                y_train,
-                np.hstack([x_test, w_gen_agg]),
-                y_test,
-                ds_cfg["n_estimators"],
-                ds_cfg["max_depth"],
-                seed,
-            )
-            downstream_rows.append({"feature_set": f"X + {MODEL_DISPLAY_NAMES.get(model_name, model_name)}", **ds_res})
-
-    comparison_df = pd.DataFrame(comparison_rows)
-    comparison_df.to_csv(results_dir / "model_comparison.csv", index=False)
-
-    downstream_df = pd.DataFrame(downstream_rows)
-    downstream_df.to_csv(results_dir / "downstream_ids_comparison.csv", index=False)
-
-    # Paired statistical tests against Random Forest baseline (if available)
-    stat_tests: dict[str, Any] = {}
-    if "baseline_random_forest" in generated_test_arrays:
-        w_true_np = w_test_df.to_numpy()
-        ref = generated_test_arrays["baseline_random_forest"]
-        for m_name, pred_arr in generated_test_arrays.items():
-            if m_name != "baseline_random_forest":
-                stat_tests[f"{m_name}_vs_random_forest"] = paired_mae_comparison(w_true_np, pred_arr, ref)
-
-    # Save JSON summaries for UI
-    summary_payload = {
-        "model_comparison": comparison_rows,
-        "downstream_ids": downstream_rows,
-        "statistical_tests": stat_tests,
+def evaluate_run(name, split_id, cfg, num_samples, pilot=False, resume=False, device="auto"):
+    if num_samples < 1 or (not pilot and num_samples < 100):
+        raise ValueError("Final stochastic evaluation requires at least 100 draws per row.")
+    started = time.perf_counter()
+    split_path, _, root = run_paths(split_id, pilot)
+    plan_path = root / "manifests" / split_id / f"{name}.json"
+    out = root / "metrics" / split_id / name
+    loaded = load_trained_model(name, split_id, device, pilot, evaluated_sampler=False)
+    prep = loaded.preprocessor
+    x, y, w, _ = read_partition(split_path, "test")
+    if pilot:
+        x, y, w = x.iloc[:128], y[:128], w.iloc[:128]
+    observed = w.to_numpy(dtype=np.float32)
+    c = prep.condition(x, y)
+    m = num_samples if loaded.stochastic else 1
+    identity = {
+        "version": "phase2", "model": name, "split_id": split_id, "pilot": pilot,
+        "n_test_rows": len(x), "test_rows": fingerprint(x.index.tolist()), "n_draws": m,
+        "parameters": cfg, "training": loaded.run, "preprocessor_hash": loaded.run["preprocessor_hash"],
+        "device": str(loaded.device),
     }
-    with (results_dir / "evaluation_summary.json").open("w", encoding="utf-8") as f:
-        json.dump(summary_payload, f, indent=2)
+    key = fingerprint(identity)
+    previous = read_json(plan_path) if resume and plan_path.exists() else {}
+    if (previous.get("identity") == key and previous.get("status") == ("pilot" if pilot else "complete")
+            and (out / "metrics.csv").exists()):
+        print(f"Already evaluated {split_id} {name}", flush=True)
+        return
+    sampler = {}
+    if name in ("unet_diffusion", "stable_diffusion"):
+        if previous.get("identity") == key and previous.get("sampler"):
+            sampler = previous["sampler"]
+            loaded.model.sampling_method = sampler["selected"]["method"]
+            if loaded.model.sampling_method == "ddim":
+                loaded.model.ddim_steps = sampler["selected"]["steps"]
+        elif pilot:
+            sampler = {"selected": {"method": loaded.model.sampling_method, "steps": loaded.model.ddim_steps}}
+        else:
+            chosen, tested = benchmark_sampler(loaded, split_path, cfg)
+            sampler = {"selected": chosen, "validation_benchmarks": tested}
+    plan = {**identity, "identity": key, "sampler": sampler, "status": "running"}
+    write_json(plan_path, plan)
+    chunks = out / "chunks" / key[:16]
+    chunks.mkdir(parents=True, exist_ok=True)
+    pairs = energy_pairs(m, cfg["energy_pairs"], cfg["pair_seed"]) if m > 1 else None
+    # The support size uses held-out observed extrema only for the diagnostic histogram.
+    bound = max(int(np.rint(observed * GRID).max()),
+                max(round(prep.w_train_maxs.get(name, 1) * grid) for name, grid in zip(W_FEATURES, GRID)))
+    size = bound + 1
+    hist = np.zeros((3, len(W_FEATURES), size), dtype=np.int64)
+    gen_moments = np.zeros((3, len(W_FEATURES) + 1, len(W_FEATURES) + 1), dtype=np.float64)
+    invalid = np.zeros(len(W_FEATURES), dtype=np.int64)
+    row_blocks = []
+    for start in range(0, len(x), cfg["connection_chunk"]):
+        end = min(start + cfg["connection_chunk"], len(x))
+        path = chunks / f"{start:07}.npz"
+        if not resume or not path.exists():
+            samples, invalid_count = loaded.sample(c[start:end], m, [cfg["sampling_seed"], start],
+                                                   cfg["draw_chunk"], cfg["inference_batch"])
+            if loaded.stochastic:
+                result = row_statistics(samples, observed[start:end], prep.raw_scale, pairs,
+                                        np.random.default_rng([cfg["pit_seed"], start]))
+                block_hist, block_moments = marginal_chunk(samples, y[start:end], size)
+                # Keep only nonzero histogram entries on disk.
+                coordinates = np.nonzero(block_hist)
+                result.update(hist_coordinates=np.stack(coordinates), hist_counts=block_hist[coordinates],
+                              moments=block_moments)
+            else:
+                result = {"mean": samples[:, 0]}
+            save_npz(path, **result, invalid=invalid_count)
+        with np.load(path) as contents:
+            part = dict(contents)
+        invalid += part.pop("invalid")
+        if loaded.stochastic:
+            hist[tuple(part.pop("hist_coordinates"))] += part.pop("hist_counts")
+            gen_moments += part.pop("moments")
+        row_blocks.append(part)
+    rows = {key: np.concatenate([part[key] for part in row_blocks]) for key in row_blocks[0]}
+    save_npz(out / "row_summaries.npz", **rows, row_id=x.index.to_numpy(dtype=str))
+    metrics, curves, correlations = describe_rows(rows, observed, x, y, prep, hist, gen_moments, cfg, loaded.stochastic)
+    metrics = metrics.assign(model=name, split_id=split_id, n_draws=m, status="pilot" if pilot else "complete",
+                             available=metrics.value.notna(),
+                             predictor_type="stochastic" if loaded.stochastic else "point")
+    metrics.to_csv(out / "metrics.csv", index=False)
+    curves.to_csv(out / "curves.csv", index=False)
+    correlations.to_csv(out / "correlations.csv", index=False)
+    if loaded.stochastic:
+        act_hist, _ = marginal_chunk(observed[:, None], y, size)
+        save_npz(out / "marginal_histograms.npz", actual=act_hist, generated=hist, grid=GRID)
+        if not pilot:
+            from src.evaluation.phase2_plots import plot_calibration, plot_marginals
 
-    with (metrics_dir / "per_feature_metrics.json").open("w", encoding="utf-8") as f:
-        json.dump(per_feature_all, f, indent=2)
+            plot = root / "plots" / split_id / name / "calibration.png"
+            plot_calibration(curves, plot)
+            plot_marginals(act_hist, hist, GRID, plot)
+    plan.update(status="pilot" if pilot else "complete", runtime_seconds=time.perf_counter() - started,
+                invalid_before_projection=dict(zip(W_FEATURES, invalid.tolist())))
+    write_json(plan_path, plan)
+    print(f"Evaluated {split_id} {name}: {len(x):,} rows × {m} in {plan['runtime_seconds']:.1f}s", flush=True)
 
-    # Generate plots
-    plot_model_comparison(comparison_df, plots_dir)
-    plot_downstream_ids(downstream_df, plots_dir)
-    gen_subset = {k: v for k, v in w_gen_for_plots.items() if k in STOCHASTIC_MODELS}
-    if gen_subset:
-        plot_correlation_heatmaps(w_test_df, gen_subset, plots_dir)
-        plot_distribution_and_scatter(
-            w_test_df,
-            gen_subset,
-            ["count", "srv_count", "serror_rate", "same_srv_rate", "dst_host_srv_count"],
-            plots_dir,
-        )
 
-    logger.info("Evaluation pipeline complete. Results saved to %s", results_dir)
-    return summary_payload
+def aggregate_metrics(metrics, split_ids):
+    columns = ["model", "class_group", "feature", "metric", "predictor_type"]
+    wide = metrics.pivot(index=columns, columns="split_id", values="value").reindex(columns=split_ids)
+    wide["mean"] = wide[split_ids].mean(axis=1)
+    wide["std"] = wide[split_ids].std(axis=1, ddof=1)
+    wide["n_completed"] = wide[split_ids].count(axis=1)
+    return wide.reset_index()
+
+
+def aggregate(root: Path, split_ids, target_draws=100):
+    root.mkdir(parents=True, exist_ok=True)
+    with FileLock(root / ".aggregate.lock"):
+        _aggregate(root, split_ids, target_draws)
+
+
+def _aggregate(root: Path, split_ids, target_draws):
+    results = root / "results"
+    results.mkdir(parents=True, exist_ok=True)
+    models = []
+    status = []
+    for split in split_ids:
+        _, model_root, _ = run_paths(split)
+        for model in AVAILABLE_MODEL_NAMES:
+            path = root / "metrics" / split / model / "metrics.csv"
+            complete = path.exists() and is_current_final(root, split, model, target_draws)
+            if complete:
+                frame = pd.read_csv(path)
+                frame["available"] = frame.value.notna()
+                models.append(frame)
+            run_file = model_root / model / "run.json"
+            training_status = read_json(run_file)["status"] if run_file.exists() else "pending"
+            history = model_root / model / "training_history.json"
+            loss_path = root / "plots" / split / model / "training_loss.png"
+            if (training_status == "trained" and history.exists()
+                    and (not loss_path.exists() or history.stat().st_mtime > loss_path.stat().st_mtime)):
+                from src.training.trainer import save_loss_plot
+
+                save_loss_plot(read_json(history), f"{split} · {model} training", loss_path)
+            status.append({"split_id": split, "model": model, "status": "complete" if complete else "pending",
+                           "trained": training_status == "trained", "training_status": training_status})
+    write_json(results / "evaluation_summary.json",
+               {"version": "phase2", "split_ids": split_ids, "n_draws": target_draws, "runs": status})
+    if not models:
+        return
+    metrics = pd.concat(models, ignore_index=True)
+    metrics.to_csv(results / "per_feature_metrics.csv", index=False)
+    split_metrics = metrics[metrics.feature.str.startswith("__")]
+    split_metrics.to_csv(results / "per_split_metrics.csv", index=False)
+    aggregates = aggregate_metrics(metrics, split_ids)
+    aggregates.to_csv(results / "aggregated_metrics.csv", index=False)
+    summary = aggregates[aggregates.feature.str.startswith("__")]
+    summary[summary.class_group == "overall"].to_csv(results / "model_comparison.csv", index=False)
+    summary[summary.class_group.isin(("normal", "attack", "class_balanced"))].to_csv(
+        results / "classwise_comparison.csv", index=False)
+    keys = ["split_id", "class_group", "feature", "metric", "n_draws"]
+    empirical = split_metrics[split_metrics.model == "baseline_empirical"][keys + ["value"]]
+    matched = split_metrics[(split_metrics.model != "baseline_empirical") & (split_metrics.predictor_type == "stochastic")]
+    matched = matched.merge(empirical, on=keys, suffixes=("", "_empirical"))
+    matched["paired_difference"] = matched.value - matched.value_empirical
+    matched.to_csv(results / "paired_differences.csv", index=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--experiment", choices=["phase2"], default="phase2")
+    parser.add_argument("--splits", nargs="+", default=["all"])
+    parser.add_argument("--models", nargs="+", choices=AVAILABLE_MODEL_NAMES, default=AVAILABLE_MODEL_NAMES)
+    parser.add_argument("--num-samples", type=int)
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    parser.add_argument("--pilot", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--skip-aggregation", action="store_true")
+    parser.add_argument("--aggregate-only", action="store_true")
+    args = parser.parse_args()
+    settings = load_yaml_config("configs/training.yaml")["phase2"]
+    cfg = settings["evaluation"].copy()
+    batch_overrides = cfg.pop("inference_batch_overrides", {})
+    n = args.num_samples if args.num_samples is not None else (8 if args.pilot else cfg["num_samples"])
+    if n < (1 if args.pilot else 100):
+        parser.error("Final evaluation uses at least 100 draws; --pilot uses isolated artifacts.")
+    if args.aggregate_only:
+        if args.pilot:
+            parser.error("Pilot results cannot enter final aggregation.")
+        ids = resolve_selection(["all"])
+        aggregate(run_paths(ids[0])[2], ids, n)
+        return
+    torch.set_num_threads(settings["cpu_threads"])
+    split_ids = resolve_selection(args.splits)
+    if args.pilot and args.splits == ["all"]:
+        split_ids = split_ids[:1]
+    for model in args.models:
+        for split in split_ids:
+            if is_model_available(model, split, args.pilot):
+                _, _, root = run_paths(split, args.pilot)
+                locks = root / "manifests" / split
+                locks.mkdir(parents=True, exist_ok=True)
+                with FileLock(locks / f".{model}.lock"):
+                    run_cfg = {**cfg, "inference_batch": batch_overrides.get(model, cfg["inference_batch"])}
+                    evaluate_run(model, split, run_cfg, n, args.pilot, args.resume, args.device)
+            else:
+                print(f"Pending training: {split} {model}")
+        if not args.pilot and not args.skip_aggregation:
+            aggregate(run_paths(split_ids[0])[2], resolve_selection(["all"]), n)
 
 
 if __name__ == "__main__":
-    evaluate_all()
+    main()

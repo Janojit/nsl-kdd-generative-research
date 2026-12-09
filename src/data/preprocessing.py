@@ -283,3 +283,110 @@ def save_preprocessing_metadata(metadata: dict[str, Any], path: str | Path) -> P
     with out_path.open("w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)
     return out_path
+
+
+class ConditionalPreprocessor(TabularPreprocessor):
+    """Training-fitted transform and raw-scale decoding for Phase 2."""
+
+    def fit(self, x_train_df, w_train_df):
+        super().fit(x_train_df, w_train_df)
+        values = w_train_df[self.w_features].to_numpy(dtype=np.float64)
+        series = x_train_df.loc[x_train_df.duration > 0, "duration"]
+        self.duration_cuts = sorted(set(series.quantile([0.25, 0.50, 0.75]).tolist())) if len(series) else []
+        self.raw_scale = values.std(axis=0)
+        self.constant_values = {
+            name: float(values[0, j])
+            for j, name in enumerate(self.w_features)
+            if np.all(values[:, j] == values[0, j])
+        }
+        self.zero_fractions = dict(zip(self.w_features, (values == 0).mean(axis=0).tolist()))
+        self.raw_scale[list(map(self.w_features.index, self.constant_values))] = 0
+        self.raw_order = [self.w_transformed_names.index(name) for name in self.w_features]
+        return self
+
+    def condition(self, x_df: pd.DataFrame, y: np.ndarray) -> np.ndarray:
+        if list(x_df.columns) != self.x_features:
+            raise ValueError(f"X must contain exactly these ordered columns: {self.x_features}")
+        y = np.asarray(y)
+        if y.shape != (len(x_df),) or not np.isin(y, [0, 1]).all():
+            raise ValueError("Provide one binary Y value per row.")
+        protocols = x_df["protocol_type"]
+        if not protocols.map(lambda value: isinstance(value, str) and bool(value.strip())).all():
+            raise ValueError("protocol_type must be a nonempty string.")
+        counts = x_df[self.x_numerical + self.x_binary].to_numpy(dtype=float)
+        if (not np.isfinite(counts).all() or (counts < 0).any()
+                or (counts != np.rint(counts)).any() or not x_df["land"].isin([0, 1]).all()):
+            raise ValueError("Expected nonnegative integer X counts and binary land.")
+        return np.column_stack((self.transform_X(x_df), y.astype(np.float32)))
+
+    def get_metadata(self) -> dict[str, Any]:
+        return {**super().get_metadata(), "conditioning": self.x_transformed_names + ["Y"],
+                "raw_W_order": self.w_features, "unknown_protocol": "all-zero one-hot",
+                "constant_W": self.constant_values, "train_zero_fractions": self.zero_fractions,
+                "train_duration_positive_quantiles": self.duration_cuts,
+                "train_W_raw_scale": self.raw_scale.tolist()}
+
+    def inverse_transform_W(self, w_array, threshold_binary=False, clip_bounds=False):
+        """Invert the fitted transform independently of generated-value projection."""
+        self._check_fitted()
+        w_array = np.asarray(w_array, dtype=np.float64)
+        if w_array.ndim != 2 or w_array.shape[1] != self.w_dim:
+            raise ValueError(f"Expected shape (N, {self.w_dim}), got {w_array.shape}.")
+        if clip_bounds:
+            return super().inverse_transform_W(w_array, threshold_binary, clip_bounds)
+        numeric = self.w_num_scaler.inverse_transform(w_array[:, :self.w_num_dim])
+        for name in self.w_log1p_cols:
+            idx = self.w_numerical.index(name)
+            numeric[:, idx] = np.expm1(numeric[:, idx])
+        binary = w_array[:, self.w_num_dim:]
+        if threshold_binary:
+            binary = binary >= 0.5
+        return pd.DataFrame(np.column_stack((numeric, binary))[:, self.raw_order], columns=self.w_features)
+
+    def decode(self, outputs: np.ndarray, rng: np.random.Generator | None,
+               binary_probabilities: bool = True) -> tuple[np.ndarray, np.ndarray]:
+        """Return raw values and per-feature pre-projection violations.
+
+        A supplied RNG requests a stochastic draw. Otherwise return point values
+        and preserve binary probabilities for baselines with probability heads.
+        """
+        if outputs.shape[-1] != self.w_dim:
+            raise ValueError("Output schema does not match the fitted W transform.")
+        shape = outputs.shape
+        flat = outputs.reshape(-1, self.w_dim)
+        split = self.w_num_dim
+        numbers = self.w_num_scaler.inverse_transform(flat[:, :split].astype(np.float64))
+        binaries = flat[:, split:]
+        invalid = np.zeros(flat.shape, dtype=bool)
+        for j, name in enumerate(self.w_numerical):
+            values = numbers[:, j]
+            upper = 1.0 if name in self.rate_features else 2.0 if name == "su_attempted" else self.w_train_maxs[name]
+            if name in self.w_log1p_cols:
+                upper_log = np.log1p(upper)
+                invalid[:, j] = ~np.isfinite(values) | (values < -1e-6) | (values > upper_log + 1e-6)
+                values = np.expm1(np.clip(values, 0, upper_log))
+            else:
+                invalid[:, j] = ~np.isfinite(values) | (values < -1e-6) | (values > upper + 1e-6)
+                values = np.clip(values, 0, upper)
+            integral = name not in self.rate_features
+            grid = 1 if integral else 100
+            if rng is not None:
+                invalid[:, j] |= np.abs(values * grid - np.rint(values * grid)) > 1e-4
+                values = np.rint(values * grid) / grid
+            numbers[:, j] = values
+        invalid[:, split:] = ~np.isfinite(binaries) | (binaries < 0) | (binaries > 1)
+        if not binary_probabilities:
+            invalid[:, split:] |= (binaries != 0) & (binaries != 1)
+        binaries = np.clip(binaries, 0, 1)
+        if rng is not None:
+            binaries = rng.random(binaries.shape) < binaries if binary_probabilities else binaries >= 0.5
+        result = np.column_stack((numbers, binaries))[:, self.raw_order]
+        invalid = invalid[:, self.raw_order]
+        for name, value in self.constant_values.items():
+            j = self.w_features.index(name)
+            # Constant positions have a deterministic train-fitted outcome.
+            invalid[:, j] |= np.abs(result[:, j] - value) > 1e-6
+            result[:, j] = value
+        if not np.isfinite(flat).all() or not np.isfinite(result).all():
+            raise ValueError("Model emitted non-finite W.")
+        return result.reshape(shape).astype(np.float32), invalid.reshape(shape)

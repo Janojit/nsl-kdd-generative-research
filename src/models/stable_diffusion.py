@@ -312,7 +312,7 @@ class StableTabularLatentDiffusion(BaseConditionalGenerator):
         return self.history
 
     @torch.no_grad()
-    def generate(self, X: np.ndarray, num_samples: int = 1, batch_size: int = 2048) -> np.ndarray:
+    def generate(self, X: np.ndarray, num_samples: int = 1, batch_size: int = 2048, generator: torch.Generator | None = None) -> np.ndarray:
         self.autoencoder.eval()
         self.denoiser.eval()
         x_tensor = torch.as_tensor(X, dtype=torch.float32)
@@ -325,9 +325,9 @@ class StableTabularLatentDiffusion(BaseConditionalGenerator):
                 xb = x_tensor[start : start + batch_size].to(self.device)
                 shape = (xb.shape[0], self.latent_dim)
                 if self.sampling_method == "ddim":
-                    z_gen = self.schedule.sample_ddim(self.denoiser, shape, xb, self.ddim_steps)
+                    z_gen = self.schedule.sample_ddim(self.denoiser, shape, xb, self.ddim_steps, generator)
                 else:
-                    z_gen = self.schedule.sample_ddpm(self.denoiser, shape, xb)
+                    z_gen = self.schedule.sample_ddpm(self.denoiser, shape, xb, generator)
                 num_out, bin_logits = self.autoencoder.decode(z_gen)
                 parts = []
                 if num_out is not None:

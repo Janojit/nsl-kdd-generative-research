@@ -8,3 +8,10 @@ __pycache__/
 .DS_Store
 Thumbs.db
 *.log
+
+.uv-cache/
+.venv-phase2-data/
+data/phase2/split_*/
+!data/phase2/feature_mapping.json
+models/phase2*/
+experiments/phase2*/

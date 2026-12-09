@@ -1,4 +1,4 @@
-"""Conditional Variational Autoencoder (CVAE) for P(W | X) generation."""
+"""Conditional Variational Autoencoder (CVAE) for P(W | C), where C contains X and Y generation."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ logger = get_logger(__name__)
 
 
 class _CVAENet(nn.Module):
-    """Encoder q(z | X, W) and Decoder p(W | X, z)."""
+    """Encoder q(z | C, W) and Decoder p(W | C, z)."""
 
     def __init__(
         self,
@@ -229,7 +229,7 @@ class ConditionalVAE(BaseConditionalGenerator):
         return self.history
 
     @torch.no_grad()
-    def generate(self, X: np.ndarray, num_samples: int = 1, batch_size: int = 2048) -> np.ndarray:
+    def generate(self, X: np.ndarray, num_samples: int = 1, batch_size: int = 2048, generator: torch.Generator | None = None) -> np.ndarray:
         self.net.eval()
         x_tensor = torch.as_tensor(X, dtype=torch.float32)
         n = x_tensor.shape[0]
@@ -239,7 +239,7 @@ class ConditionalVAE(BaseConditionalGenerator):
             outs: list[np.ndarray] = []
             for start in range(0, n, batch_size):
                 xb = x_tensor[start : start + batch_size].to(self.device)
-                z = torch.randn(xb.shape[0], self.latent_dim, device=self.device)
+                z = torch.randn(xb.shape[0], self.latent_dim, device=self.device, generator=generator)
                 num_out, bin_logits = self.net.decode(xb, z)
                 parts = []
                 if num_out is not None:

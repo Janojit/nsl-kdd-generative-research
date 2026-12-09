@@ -5,12 +5,9 @@ active_profile: "lightweight"
 
 general:
   seed: 42
-  seeds_for_stats: [42, 123, 456]
   device: "auto" # "auto", "cuda", or "cpu"
   num_workers: 0 # 0 is safest on Windows
   pin_memory: true
-  checkpoints_dir: "models"
-  experiments_dir: "experiments"
 
 profiles:
   lightweight:
@@ -20,8 +17,6 @@ profiles:
     lr_scheduler_patience: 4
     lr_scheduler_factor: 0.5
     gradient_clip_norm: 1.0
-    diffusion_eval_samples: 5
-    downstream_max_iter: 300
 
   full:
     batch_size: 512
@@ -30,8 +25,6 @@ profiles:
     lr_scheduler_patience: 6
     lr_scheduler_factor: 0.5
     gradient_clip_norm: 1.0
-    diffusion_eval_samples: 20
-    downstream_max_iter: 1000
 
 optimizers:
   vae:
@@ -62,3 +55,23 @@ optimizers:
   mlp_baseline:
     lr: 0.001
     weight_decay: 0.00001
+
+phase2:
+  cpu_threads: 4
+  evaluation:
+    num_samples: 100
+    sampling_seed: 48017
+    pit_seed: 61031
+    pair_seed: 1913
+    energy_pairs: 16
+    connection_chunk: 256
+    draw_chunk: 100
+    inference_batch: 8192
+    inference_batch_overrides:
+      stable_diffusion: 32768
+    sparse_group_size: 100
+    reliability_bins: 10
+    histogram_bins: 10
+    diffusion_validation_rows: 256
+    diffusion_validation_draws: 20
+    diffusion_ddim_candidates: [15, 25]

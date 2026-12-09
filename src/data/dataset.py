@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader, Dataset
 
 
 class TabularConditionalDataset(Dataset):
-    """PyTorch Dataset yielding ``(X, W)`` pairs for conditional generation."""
+    """PyTorch dataset yielding encoded conditioning and target pairs."""
 
     def __init__(self, x_data: np.ndarray, w_data: np.ndarray) -> None:
         if len(x_data) != len(w_data):

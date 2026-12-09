@@ -1,4 +1,4 @@
-"""U-Net-based Conditional Tabular Diffusion Model (DDPM / DDIM) for P(W | X)."""
+"""U-Net-based Conditional Tabular Diffusion Model (DDPM / DDIM) for P(W | C), where C contains X and Y."""
 
 from __future__ import annotations
 
@@ -96,8 +96,9 @@ class DiffusionSchedule:
         denoiser: nn.Module,
         shape: tuple[int, int],
         cond: torch.Tensor,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
-        x = torch.randn(shape, device=self.device)
+        x = torch.randn(shape, device=self.device, generator=generator)
         for step in reversed(range(self.num_timesteps)):
             t = torch.full((shape[0],), step, device=self.device, dtype=torch.long)
             eps_pred = denoiser(x, t, cond)
@@ -108,7 +109,7 @@ class DiffusionSchedule:
                 x - ((1.0 - alpha) / torch.sqrt(1.0 - alpha_bar)) * eps_pred
             )
             if step > 0:
-                x = mean + torch.sqrt(beta) * torch.randn_like(x)
+                x = mean + torch.sqrt(beta) * torch.randn(x.shape, device=x.device, generator=generator)
             else:
                 x = mean
         return x
@@ -120,9 +121,10 @@ class DiffusionSchedule:
         shape: tuple[int, int],
         cond: torch.Tensor,
         ddim_steps: int = 25,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         step_indices = np.linspace(0, self.num_timesteps - 1, ddim_steps, dtype=int)[::-1]
-        x = torch.randn(shape, device=self.device)
+        x = torch.randn(shape, device=self.device, generator=generator)
         for i, step in enumerate(step_indices):
             t = torch.full((shape[0],), int(step), device=self.device, dtype=torch.long)
             eps_pred = denoiser(x, t, cond)
@@ -327,7 +329,7 @@ class UNetConditionalDiffusion(BaseConditionalGenerator):
         return self.history
 
     @torch.no_grad()
-    def generate(self, X: np.ndarray, num_samples: int = 1, batch_size: int = 2048) -> np.ndarray:
+    def generate(self, X: np.ndarray, num_samples: int = 1, batch_size: int = 2048, generator: torch.Generator | None = None) -> np.ndarray:
         self.denoiser.eval()
         x_tensor = torch.as_tensor(X, dtype=torch.float32)
         n = x_tensor.shape[0]
@@ -339,11 +341,9 @@ class UNetConditionalDiffusion(BaseConditionalGenerator):
                 xb = x_tensor[start : start + batch_size].to(self.device)
                 shape = (xb.shape[0], self.w_dim)
                 if self.sampling_method == "ddim":
-                    w_gen = self.schedule.sample_ddim(self.denoiser, shape, xb, self.ddim_steps)
+                    w_gen = self.schedule.sample_ddim(self.denoiser, shape, xb, self.ddim_steps, generator)
                 else:
-                    w_gen = self.schedule.sample_ddpm(self.denoiser, shape, xb)
-                if self.w_bin_dim > 0:
-                    w_gen[:, self.w_num_dim :] = torch.clamp(w_gen[:, self.w_num_dim :], 0.0, 1.0)
+                    w_gen = self.schedule.sample_ddpm(self.denoiser, shape, xb, generator)
                 outs.append(w_gen.cpu().numpy())
             all_samples.append(np.vstack(outs).astype(np.float32))
 

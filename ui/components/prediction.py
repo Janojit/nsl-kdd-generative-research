@@ -1,93 +1,137 @@
-"""Interactive Prediction page component."""
+"""Interactive Phase 2 inference and shared artifact selection."""
 
-from __future__ import annotations
-
-import json
-from typing import Any
-
+import numpy as np
 import pandas as pd
 import streamlit as st
 
+from src.data.feature_split import W_FEATURES, X_FEATURES
 from src.inference.predict import (
-    AVAILABLE_MODEL_NAMES,
-    MODEL_DISPLAY_NAMES,
-    is_model_available,
-    predict_from_raw_X,
+    AVAILABLE_MODEL_NAMES, MODEL_DISPLAY_NAMES, POINT_MODELS, is_model_available, load_trained_model, predict,
+    resolve_selection, run_paths,
 )
-from src.utils.config import resolve_path
+from ui.components.guide import INPUT_HELP, LABEL_NAMES, feature_name, split_name
 
 
-def _load_categories(x_train_path: str = "data/train/X_train.csv") -> dict[str, list[str]]:
-    p = resolve_path(x_train_path)
-    if not p.exists():
-        return {"protocol_type": ["tcp", "udp", "icmp"], "service": ["http", "ftp_data", "private", "smtp"], "flag": ["SF", "S0", "REJ"]}
-    df = pd.read_csv(p, usecols=["protocol_type", "service", "flag"])
-    return {col: sorted(df[col].astype(str).unique().tolist()) for col in df.columns}
+@st.cache_resource
+def load_for_ui(name, split, run_token):
+    return load_trained_model(name, split)
 
 
-def render_interactive_prediction() -> None:
-    """Render dynamic X input form and multi-model W generation."""
-    st.header("Interactive Prediction (X → Generated W)")
-    st.info(
-        "Manually entered X values do not have ground-truth actual W. "
-        "To compare against ground-truth W, use the **Actual vs Generated W** page."
-    )
+def available_splits():
+    try:
+        return resolve_selection(["all"])
+    except FileNotFoundError:
+        st.info("Test splits appear after the experiment data has been prepared.")
+        return []
 
-    mapping_path = resolve_path("data/feature_mapping.json")
-    if not mapping_path.exists():
-        st.error("`data/feature_mapping.json` not found. Run `uv run python -m src.data.feature_split` first.")
-        return
 
-    with mapping_path.open("r", encoding="utf-8") as f:
-        feature_mapping: dict[str, Any] = json.load(f)
+def available_stochastic_models(split):
+    return [m for m in AVAILABLE_MODEL_NAMES if m not in POINT_MODELS and is_model_available(m, split)]
 
-    categories = _load_categories()
 
-    selected_models = st.multiselect(
-        "Select model(s) for inference",
-        options=AVAILABLE_MODEL_NAMES,
-        default=[m for m in ["vae", "unet_diffusion"] if is_model_available(m)] or [AVAILABLE_MODEL_NAMES[0]],
-        format_func=lambda m: f"{MODEL_DISPLAY_NAMES.get(m, m)} {'(Ready)' if is_model_available(m) else '(Missing)'}",
-    )
-    num_samples = st.slider("Number of stochastic samples (for uncertainty)", min_value=1, max_value=20, value=5)
+def select_artifact(key):
+    splits = available_splits()
+    if not splits:
+        return None, None
+    a, b = st.columns(2)
+    split = a.selectbox("Training and test split", splits, format_func=split_name, key=f"{key}_split",
+                        help="Each split has its own fitted version of each model.")
+    options = available_stochastic_models(split)
+    if not options:
+        st.info("Sampling will be available when a model finishes training for this split.")
+        return split, None
+    model = b.selectbox("Model", options, format_func=MODEL_DISPLAY_NAMES.get, key=f"{key}_model")
+    return split, model
 
-    with st.form("interactive_x_form"):
-        st.subheader("Input Inexpensive Features (X)")
-        cols = st.columns(3)
-        user_inputs: dict[str, Any] = {}
-        for idx, feat in enumerate(feature_mapping["X"]):
-            col = cols[idx % 3]
-            name = feat["name"]
-            ftype = feat["type"]
-            with col:
-                if ftype == "categorical":
-                    opts = categories.get(name, ["other"])
-                    user_inputs[name] = st.selectbox(name, options=opts, help=feat["reason"])
-                elif ftype == "binary":
-                    user_inputs[name] = int(st.selectbox(name, options=[0, 1], help=feat["reason"]))
-                else:
-                    default_val = 100.0 if "bytes" in name else 0.0
-                    user_inputs[name] = float(
-                        st.number_input(name, min_value=0.0, value=default_val, step=1.0, help=feat["reason"])
-                    )
-        submitted = st.form_submit_button("Generate Expensive Features (W)")
 
-    if submitted:
-        if not selected_models:
-            st.warning("Please select at least one model.")
-            return
-        x_df = pd.DataFrame([user_inputs])
-        for m_name in selected_models:
-            if not is_model_available(m_name):
-                st.error(f"Checkpoint for **{MODEL_DISPLAY_NAMES.get(m_name, m_name)}** is missing. Train it first.")
-                continue
-            res = predict_from_raw_X(m_name, x_df, num_samples=num_samples)
-            st.subheader(f"Generated W — {MODEL_DISPLAY_NAMES.get(m_name, m_name)}")
-            out_df = pd.DataFrame(
-                {
-                    "Feature": res["mean_df"].columns,
-                    "Generated Mean": res["mean_df"].iloc[0].values,
-                    "Sampling Std": res["std_df"].iloc[0].values,
-                }
-            )
-            st.dataframe(out_df, use_container_width=True, hide_index=True)
+def run_inference(model, split, x, y, draws, seed):
+    _, model_path, evaluation = run_paths(split)
+    manifest = evaluation / "manifests" / split / f"{model}.json"
+    token = ((model_path / model / "run.json").stat().st_mtime_ns,
+             manifest.stat().st_mtime_ns if manifest.exists() else 0)
+    loaded = load_for_ui(model, split, token)
+    return predict(loaded, x, y, draws, seed=seed)[0]
+
+
+def input_form(key):
+    with st.form(key, border=True):
+        st.markdown("**Enter the details you already know**")
+        a, b, c = st.columns(3)
+        duration = a.number_input("Connection duration (seconds)", min_value=0, step=1, help=INPUT_HELP["duration"])
+        protocol = b.selectbox("Network protocol", ["tcp", "udp", "icmp"], format_func=str.upper,
+                               help=INPUT_HELP["protocol_type"])
+        land = c.selectbox("Same source and destination?", [0, 1], format_func={0: "No", 1: "Yes"}.get,
+                           help=INPUT_HELP["land"])
+        wrong = a.number_input("Wrong fragment count", min_value=0, step=1, help=INPUT_HELP["wrong_fragment"])
+        urgent = b.number_input("Urgent packet count", min_value=0, step=1, help=INPUT_HELP["urgent"])
+        label = c.selectbox("Known connection label", [0, 1], format_func=LABEL_NAMES.get,
+                            help="Supply the label the model should assume when generating measurements.")
+        with st.expander("Sampling settings"):
+            draws = st.number_input("Number of generated examples", min_value=1, max_value=2000, value=100,
+                                    help="Each example contains all 32 measurements for the same connection.")
+            seed = st.number_input("Random seed", min_value=0, value=42,
+                                   help="Use the same seed and inputs to reproduce the same draws.")
+        generate = st.form_submit_button("Generate possible measurements", type="primary")
+    x = pd.DataFrame([[duration, protocol, land, wrong, urgent]], columns=X_FEATURES)
+    return x, [label], int(draws), int(seed), generate
+
+
+def generated_table(samples):
+    return pd.DataFrame({
+        "feature": W_FEATURES, "mean": samples.mean(axis=0), "median": np.median(samples, axis=0),
+        "sd": samples.std(axis=0), "lower_90": np.quantile(samples, 0.05, axis=0),
+        "upper_90": np.quantile(samples, 0.95, axis=0),
+    })
+
+
+def display_summary(table):
+    """Give generated and held-out table columns the same names."""
+    display = table.copy()
+    display.insert(1, "Measurement name", table.feature.map(feature_name))
+    return display.rename(columns={
+        "feature": "Dataset field", "mean": "Generated average", "median": "Generated median",
+        "sd": "Standard deviation", "lower_90": "90% range starts", "upper_90": "90% range ends",
+        "actual": "Recorded value", "covered": "In the 90% range?", "randomized_rank": "Randomized rank",
+        "pit": "Rank on a 0–1 scale",
+    })
+
+
+def manual_samples(key):
+    split, model = select_artifact(key)
+    if model is None:
+        return None
+    x, y, draws, seed, generate = input_form(f"{key}_form")
+    cache_key = f"{key}_generated_examples"
+    if generate:
+        try:
+            with st.spinner("Generating possible values for the 32 measurements"):
+                samples = run_inference(model, split, x, y, draws, seed)
+        except (FileNotFoundError, RuntimeError, ValueError) as error:
+            st.session_state.pop(cache_key, None)
+            st.error(f"Sampling could not finish. {error}")
+        else:
+            st.session_state[cache_key] = (split, model, y[0], samples)
+    saved = st.session_state.get(cache_key)
+    if saved and saved[:2] == (split, model):
+        samples = saved[3]
+        st.caption(f"{MODEL_DISPLAY_NAMES[model]} · {split_name(split)} · "
+                   f"Known label {LABEL_NAMES[saved[2]]} · {len(samples):,} generated examples")
+        return samples
+    return None
+
+
+def render_interactive_prediction():
+    st.header("Try your own connection")
+    st.write("Enter five connection details and the known label. The model will generate possible values for "
+             "the other 32 measurements. The results describe your scenario, which has no recorded measurements to compare.")
+    samples = manual_samples("inference")
+    if samples is not None:
+        st.subheader("Your generated ranges")
+        st.caption("The median is the middle generated value. The 90% range spans the 5th to the 95th percentile. "
+                   "For a yes-or-no flag, the generated average is the estimated chance of a yes.")
+        st.dataframe(display_summary(generated_table(samples)), hide_index=True,
+                     column_order=["Measurement name", "Generated median", "90% range starts", "90% range ends",
+                                   "Generated average", "Standard deviation", "Dataset field"])
+        with st.expander("See every generated example"):
+            st.caption("Each row is one complete generated example. Read values across a row together.")
+            st.dataframe(pd.DataFrame(samples, columns=W_FEATURES).rename(columns=feature_name))

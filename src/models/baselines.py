@@ -1,10 +1,4 @@
-"""Baseline models for expensive feature (W) reconstruction and X-only IDS.
-
-Implements Section 7.5 baselines:
-1. Mean/Median imputation baseline (unconditional statistical baseline).
-2. Random Forest multi-output regression/classification baseline.
-3. Multi-output MLP baseline (PyTorch).
-"""
+"""Point predictors for W using means, medians, random forests and an MLP."""
 
 from __future__ import annotations
 

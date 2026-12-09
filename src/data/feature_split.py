@@ -1,257 +1,263 @@
-"""Feature separation, feature_mapping.json generation, and data pipeline runner.
-
-Run via:
-    uv run python -m src.data.feature_split
-"""
+"""Prepare the pooled, group-aware Phase 2 repeated holdouts."""
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from src.data.load_dataset import (
-    extract_metadata,
-    load_train_test_datasets,
-    summarize_dataset,
-)
-from src.data.preprocessing import TabularPreprocessor, save_preprocessing_metadata
+from src.data.load_dataset import ALL_COLUMNS_WITH_DIFFICULTY, NSL_KDD_FEATURES, load_nsl_kdd_file
+from src.data.preprocessing import ConditionalPreprocessor
 from src.utils.config import load_yaml_config, resolve_path
-from src.utils.logger import get_logger
 
-logger = get_logger(__name__)
+X_FEATURES = ["duration", "protocol_type", "land", "wrong_fragment", "urgent"]
+W_FEATURES = NSL_KDD_FEATURES[9:]
+EXCLUDED = ["service", "flag", "src_bytes", "dst_bytes"]
+BINARY = ["logged_in", "root_shell", "is_host_login", "is_guest_login"]
+RATES = [name for name in W_FEATURES if name.endswith("_rate")]
+LABELS = set("""
+normal back buffer_overflow ftp_write guess_passwd imap ipsweep land loadmodule
+multihop neptune nmap perl phf pod portsweep rootkit satan smurf spy teardrop warezclient
+warezmaster apache2 httptunnel mailbomb mscan named processtable ps saint sendmail
+snmpgetattack snmpguess sqlattack udpstorm worm xlock xsnoop xterm
+""".split())
+PROTOCOLS = {"tcp", "udp", "icmp"}
+PARTITIONS = ("train", "val", "test")
 
 
-def build_default_feature_mapping() -> dict[str, Any]:
-    """Return the primary X/W feature mapping and an alternative grouping for sensitivity analysis."""
-    x_features = [
-        {"name": "duration", "type": "numerical", "reason": "Basic connection duration"},
-        {"name": "protocol_type", "type": "categorical", "reason": "Basic protocol metadata"},
-        {"name": "service", "type": "categorical", "reason": "Connection service information"},
-        {"name": "flag", "type": "categorical", "reason": "Connection status"},
-        {"name": "src_bytes", "type": "numerical", "reason": "Source-to-destination bytes"},
-        {"name": "dst_bytes", "type": "numerical", "reason": "Destination-to-source bytes"},
-        {"name": "land", "type": "binary", "reason": "Basic connection indicator"},
-        {"name": "wrong_fragment", "type": "numerical", "reason": "Basic packet metadata"},
-        {"name": "urgent", "type": "numerical", "reason": "Basic packet metadata"},
-    ]
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    w_features = [
-        {"name": "hot", "type": "numerical", "reason": "Application-level suspicious activity"},
-        {"name": "num_failed_logins", "type": "numerical", "reason": "Authentication monitoring"},
-        {"name": "logged_in", "type": "binary", "reason": "Authentication state"},
-        {"name": "num_compromised", "type": "numerical", "reason": "Compromise-related inspection"},
-        {"name": "root_shell", "type": "binary", "reason": "Privilege escalation monitoring"},
-        {"name": "su_attempted", "type": "numerical", "reason": "Privilege escalation monitoring"},
-        {"name": "num_root", "type": "numerical", "reason": "Root activity"},
-        {"name": "num_file_creations", "type": "numerical", "reason": "File-system activity"},
-        {"name": "num_shells", "type": "numerical", "reason": "Shell activity"},
-        {"name": "num_access_files", "type": "numerical", "reason": "Sensitive file access"},
-        {"name": "num_outbound_cmds", "type": "numerical", "reason": "Outbound command activity"},
-        {"name": "is_host_login", "type": "binary", "reason": "Host-level authentication"},
-        {"name": "is_guest_login", "type": "binary", "reason": "Guest authentication"},
-        {"name": "count", "type": "numerical", "reason": "Connection aggregation"},
-        {"name": "srv_count", "type": "numerical", "reason": "Service-level aggregation"},
-        {"name": "serror_rate", "type": "numerical", "reason": "Connection error statistics"},
-        {"name": "srv_serror_rate", "type": "numerical", "reason": "Service error statistics"},
-        {"name": "rerror_rate", "type": "numerical", "reason": "Connection rejection statistics"},
-        {"name": "srv_rerror_rate", "type": "numerical", "reason": "Service rejection statistics"},
-        {"name": "same_srv_rate", "type": "numerical", "reason": "Service consistency statistics"},
-        {"name": "diff_srv_rate", "type": "numerical", "reason": "Service diversity statistics"},
-        {"name": "srv_diff_host_rate", "type": "numerical", "reason": "Host diversity statistics"},
-        {"name": "dst_host_count", "type": "numerical", "reason": "Destination host aggregation"},
-        {"name": "dst_host_srv_count", "type": "numerical", "reason": "Destination service aggregation"},
-        {"name": "dst_host_same_srv_rate", "type": "numerical", "reason": "Destination service consistency"},
-        {"name": "dst_host_diff_srv_rate", "type": "numerical", "reason": "Destination service diversity"},
-        {"name": "dst_host_same_src_port_rate", "type": "numerical", "reason": "Source port statistics"},
-        {"name": "dst_host_srv_diff_host_rate", "type": "numerical", "reason": "Destination host diversity"},
-        {"name": "dst_host_serror_rate", "type": "numerical", "reason": "Destination error statistics"},
-        {"name": "dst_host_srv_serror_rate", "type": "numerical", "reason": "Destination service error statistics"},
-        {"name": "dst_host_rerror_rate", "type": "numerical", "reason": "Destination rejection statistics"},
-        {"name": "dst_host_srv_rerror_rate", "type": "numerical", "reason": "Destination service rejection statistics"},
-    ]
 
+def fingerprint(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def write_json(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def build_default_feature_mapping() -> dict:
     return {
-        "version": "1.0",
-        "description": "Primary NSL-KDD99 inexpensive (X) vs expensive (W) feature grouping.",
-        "X": x_features,
-        "W": w_features,
-        "excluded": [
-            {"name": "class", "reason": "Attack label reserved for downstream evaluation"},
-            {"name": "difficulty_level", "reason": "Dataset metadata, not a network measurement"},
+        "version": "phase2",
+        "cost_basis": "Inexpensive and expensive designations are research assumptions.",
+        "X": [
+            {"name": name, "type": {"protocol_type": "categorical", "land": "binary"}.get(name, "numerical")}
+            for name in X_FEATURES
         ],
-        "alternative_groupings": {
-            "minimal_header_only": {
-                "description": "Sensitivity analysis: only basic header/byte counts in X; move land, wrong_fragment, urgent to W.",
-                "X": [f["name"] for f in x_features[:6]],
-                "W": [f["name"] for f in x_features[6:]] + [f["name"] for f in w_features],
-            }
-        },
+        "W": [{"name": name, "type": "binary" if name in BINARY else "numerical",
+               "domain": "rate" if name in RATES else "ordinal_0_2" if name == "su_attempted"
+               else "binary" if name in BINARY else "count"} for name in W_FEATURES],
+        "Y": {"normal": 0, "attack": 1},
+        "excluded": EXCLUDED,
+        "metadata": ["attack_subtype", "difficulty_level", "source_file", "source_row", "row_id"],
     }
 
 
-def validate_feature_mapping(
-    feature_mapping: dict[str, Any],
-    train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
-) -> None:
-    """Validate feature existence, uniqueness, missingness, and X/W disjointness."""
-    x_names = [f["name"] for f in feature_mapping["X"]]
-    w_names = [f["name"] for f in feature_mapping["W"]]
-
-    if len(x_names) != len(set(x_names)):
-        raise ValueError("Duplicate features found in X.")
-    if len(w_names) != len(set(w_names)):
-        raise ValueError("Duplicate features found in W.")
-
-    overlap = set(x_names) & set(w_names)
-    if overlap:
-        raise ValueError(f"Overlap between X and W features: {overlap}")
-
-    for name in x_names + w_names:
-        if name not in train_df.columns or name not in test_df.columns:
-            raise ValueError(f"Feature '{name}' missing from train or test DataFrame.")
-
-    if train_df[x_names + w_names].isna().any().any():
-        raise ValueError("Missing values detected in training features.")
-    if test_df[x_names + w_names].isna().any().any():
-        raise ValueError("Missing values detected in testing features.")
-
-    # Verify binary features only contain {0, 1}
-    binary_names = [f["name"] for f in feature_mapping["X"] + feature_mapping["W"] if f["type"] == "binary"]
-    for col in binary_names:
-        train_vals = set(train_df[col].unique())
-        test_vals = set(test_df[col].unique())
-        if not train_vals.issubset({0, 1}) or not test_vals.issubset({0, 1}):
-            raise ValueError(
-                f"Binary feature '{col}' contains non-binary values: train={train_vals}, test={test_vals}"
-            )
-
-    logger.info("Feature mapping validated: %d X features, %d W features.", len(x_names), len(w_names))
+def encode_labels(raw: pd.Series) -> tuple[pd.Series, pd.Series]:
+    labels = raw.str.strip().str.rstrip(".").str.strip()
+    unknown = set(labels.dropna()) - LABELS
+    if labels.isna().any() or unknown:
+        raise ValueError(f"Invalid or missing NSL-KDD labels: {sorted(unknown)}")
+    return labels, labels.ne("normal").astype("uint8")
 
 
-def compute_descriptive_stats(df: pd.DataFrame, feature_names: list[str]) -> dict[str, Any]:
-    """Compute descriptive statistics for numerical and categorical features."""
-    stats: dict[str, Any] = {}
-    for col in feature_names:
-        if pd.api.types.is_numeric_dtype(df[col]):
-            s = df[col].astype(float)
-            stats[col] = {
-                "dtype": str(df[col].dtype),
-                "mean": float(s.mean()),
-                "std": float(s.std()),
-                "min": float(s.min()),
-                "median": float(s.median()),
-                "max": float(s.max()),
-                "skew": float(s.skew()),
-                "nunique": int(s.nunique()),
-            }
-        else:
-            vc = df[col].astype(str).value_counts()
-            stats[col] = {
-                "dtype": str(df[col].dtype),
-                "nunique": int(vc.shape[0]),
-                "top_categories": vc.head(10).to_dict(),
-            }
-    return stats
+def validate_feature_mapping(mapping: dict, *frames: pd.DataFrame) -> None:
+    x = [f["name"] for f in mapping["X"]]
+    w = [f["name"] for f in mapping["W"]]
+    columns = x + w + mapping["excluded"]
+    if x != X_FEATURES or w != W_FEATURES or len(columns) != 41 or set(columns) != set(NSL_KDD_FEATURES):
+        raise ValueError("Expected the ordered 5 X, 32 W and 4 excluded NSL-KDD features.")
+    for frame in frames:
+        if list(frame.columns) != ALL_COLUMNS_WITH_DIFFICULTY or frame.isna().any().any():
+            raise ValueError("Expected the full 43-column NSL-KDD schema and no missing values.")
+        if not set(frame.protocol_type).issubset(PROTOCOLS):
+            raise ValueError("Invalid protocol in source file.")
+        for name in w + [f for f in x if f != "protocol_type"]:
+            values = frame[name].to_numpy(dtype=float)
+            upper = 1 if name in RATES + BINARY + ["land"] else 2 if name == "su_attempted" else np.inf
+            if (not np.isfinite(values).all() or (values < 0).any() or (values > upper).any()
+                or (name not in RATES and (values != np.rint(values)).any())
+                or (name in RATES and not np.allclose(values, np.round(values, 2), atol=1e-8, rtol=0))):
+                raise ValueError(f"Invalid values in {name}.")
 
 
-def run_data_pipeline(data_cfg_path: str | Path = "configs/data.yaml") -> dict[str, Any]:
-    """Execute the full Phase 1 & Phase 2 data pipeline."""
+def audit_duplicates(frame: pd.DataFrame, groups: np.ndarray | None = None) -> dict:
+    if groups is None:
+        groups = frame.groupby(list(frame.columns), sort=False, dropna=False).ngroup().to_numpy()
+    _, inverse, counts = np.unique(groups, return_inverse=True, return_counts=True)
+    return {"groups": len(counts), "duplicate_groups": int((counts > 1).sum()),
+            "duplicate_rows_beyond_first": len(frame) - len(counts),
+            "rows_in_duplicate_groups": int((counts[inverse] > 1).sum())}
+
+
+def load_pool(cfg: dict) -> tuple[pd.DataFrame, dict]:
+    sources = cfg["dataset"]
+    frames, input_hashes = [], {}
+    mapping = build_default_feature_mapping()
+    for name, expected in zip((sources["train_file"], sources["test_file"]), sources["expected_rows"]):
+        path = resolve_path(sources["raw_dir"]) / name
+        df = load_nsl_kdd_file(path)
+        if len(df) != expected:
+            raise ValueError(f"{name}: expected {expected} rows, found {len(df)}.")
+        validate_feature_mapping(mapping, df)
+        df["attack_subtype"], df["Y"] = encode_labels(df["class"])
+        df["source_file"] = name
+        df["source_row"] = np.arange(1, len(df) + 1)
+        df["row_id"] = name + ":" + df.source_row.astype(str)
+        frames.append(df)
+        input_hashes[name] = sha256(path)
+    pool = pd.concat(frames, ignore_index=True)
+    model_columns = X_FEATURES + ["Y"] + W_FEATURES
+    pool["group_id"] = pool.groupby(model_columns, sort=False).ngroup()
+    crossing = pool.groupby("group_id").source_file.nunique().gt(1)
+    exact = pool.groupby(ALL_COLUMNS_WITH_DIFFICULTY, sort=False).ngroup()
+    exact_crossing = pool.groupby(exact).source_file.nunique().gt(1)
+    audit = {
+        "input_hashes": input_hashes, "source_counts": pool.source_file.value_counts().to_dict(),
+        "exact_records": {**audit_duplicates(pool, exact.to_numpy()),
+                          "groups_crossing_original_files": int(exact_crossing.sum())},
+        "modelling_records": {**audit_duplicates(pool, pool.group_id.to_numpy()),
+                              "groups_crossing_original_files": int(crossing.sum())},
+        "deduplication": "Keep all rows. Group on exact retained (X,Y,W).",
+        "su_attempted_values": sorted(map(int, pool.su_attempted.unique())),
+    }
+    return pool, audit
+
+
+def partition_groups(pool: pd.DataFrame, seed: int, test_size: float, validation_size: float) -> dict:
+    if not 0 < test_size < 1 or not 0 < validation_size < 1:
+        raise ValueError("Split fractions must be in (0, 1).")
+    rng = np.random.default_rng(seed)
+    groups = pool.groupby("group_id", sort=False).agg(y=("Y", "first"), size=("Y", "size"))
+    assignment = np.full(len(groups), -1, dtype=np.int8)
+    for _, stratum in groups.groupby("y", sort=True):
+        order = rng.permutation(len(stratum))
+        ids = stratum.index.to_numpy()[order]
+        sizes = stratum["size"].to_numpy()[order]
+        cumulative = np.r_[0, np.cumsum(sizes)]
+        test_end = np.abs(cumulative - cumulative[-1] * test_size).argmin()
+        outer = cumulative[-1] - cumulative[test_end]
+        val_end = test_end + np.abs(cumulative[test_end:] - cumulative[test_end] - outer * validation_size).argmin()
+        assignment[ids[:test_end]] = 2
+        assignment[ids[test_end:val_end]] = 1
+        assignment[ids[val_end:]] = 0
+    row_part = assignment[pool.group_id.to_numpy()]
+    assert pool.row_id.is_unique and (row_part >= 0).all()
+    partitions = {name: pool.loc[row_part == k] for k, name in enumerate(PARTITIONS)}
+    if any(part.Y.nunique() != 2 for part in partitions.values()):
+        raise ValueError("Each partition requires both Y classes.")
+    return partitions
+
+
+def summarize(part: pd.DataFrame) -> dict:
+    return {
+        "n_rows": len(part), "class_counts": part.Y.value_counts().to_dict(),
+        "class_proportions": part.Y.value_counts(normalize=True).to_dict(),
+        "subtype_counts": part.attack_subtype.value_counts().to_dict(),
+        "source_counts": part.source_file.value_counts().to_dict(),
+        "row_id_fingerprint": fingerprint(part.row_id.tolist()),
+        "modelling_groups": int(part.group_id.nunique()),
+    }
+
+
+def run_data_pipeline(data_cfg_path="configs/data.yaml", output=None, resume=False) -> dict:
     cfg = load_yaml_config(data_cfg_path)
-    dataset_cfg = cfg["dataset"]
-    outputs_cfg = cfg["outputs"]
-    prep_cfg = cfg["preprocessing"]
+    root = Path(output) if output else resolve_path("data/phase2")
+    pool, audit = load_pool(cfg)
+    mapping = build_default_feature_mapping()
+    write_json(root / "feature_mapping.json", mapping)
+    split_cfg = cfg["splits"]
+    seeds = split_cfg["seeds"]
+    if not seeds or len(set(seeds)) != len(seeds):
+        raise ValueError("Provide distinct holdout seeds.")
+    reports = []
+    for index, seed in enumerate(seeds, 1):
+        split_id = f"split_{index:02}"
+        path = root / split_id
+        processed = path / "processed"
+        identity = fingerprint([cfg, mapping, audit["input_hashes"], split_id])
+        manifest_path = path / "manifest.json"
+        prep_file = processed / "preprocessor.joblib"
+        if resume and manifest_path.exists() and prep_file.exists():
+            existing = read_json(manifest_path)
+            csvs_exist = all((path / part / f"{field}_{part}.csv").exists()
+                            for part in PARTITIONS for field in ("X", "Y", "W", "metadata"))
+            arrays_exist = all((processed / f"{field}_{part}.npy").exists()
+                               for part in PARTITIONS for field in ("C", "W"))
+            if (existing["identity"] == identity and csvs_exist and arrays_exist
+                    and sha256(prep_file) == existing["preprocessor_hash"]):
+                reports.append(existing)
+                continue
+        partitions = partition_groups(pool, seed, split_cfg["test_size"], split_cfg["validation_size"])
+        train = partitions["train"]
+        prep = ConditionalPreprocessor(mapping, rate_features=RATES, **cfg["preprocessing"])
+        prep.fit(train[X_FEATURES], train[W_FEATURES])
+        processed.mkdir(parents=True, exist_ok=True)
+        prep_path = prep.save(processed / "preprocessor.joblib")
+        train_subtypes = set(train.attack_subtype)
+        report = {
+            "experiment": "phase2", "split_id": split_id, "seed": seed, "identity": identity,
+            "test_size": split_cfg["test_size"], "validation_size": split_cfg["validation_size"],
+            "schema": prep.get_metadata(), "schema_fingerprint": fingerprint(prep.get_metadata()),
+            "preprocessor_hash": sha256(prep_path), "partitions": {}, "unseen_subtypes": {},
+            "subtype_overlap_with_train": {}, "status": "prepared",
+        }
+        for name, part in partitions.items():
+            out = path / name
+            out.mkdir(parents=True, exist_ok=True)
+            for prefix, columns in (("X", X_FEATURES), ("Y", ["Y"]), ("W", W_FEATURES),
+                                    ("metadata", mapping["metadata"][0:4] + ["group_id"])):
+                part[["row_id", *columns]].to_csv(out / f"{prefix}_{name}.csv", index=False)
+            np.save(processed / f"C_{name}.npy", prep.condition(part[X_FEATURES], part.Y.to_numpy()))
+            np.save(processed / f"W_{name}.npy", prep.transform_W(part[W_FEATURES]))
+            report["partitions"][name] = summarize(part)
+            report["unseen_subtypes"][name] = sorted(set(part.attack_subtype) - train_subtypes)
+            report["subtype_overlap_with_train"][name] = sorted(set(part.attack_subtype) & train_subtypes)
+        write_json(manifest_path, report)
+        print(split_id, {name: report["partitions"][name]["n_rows"] for name in PARTITIONS}, flush=True)
+        reports.append(report)
+    summary = {**audit, "split_ids": [report["split_id"] for report in reports], "configuration": cfg}
+    write_json(root / "pool_manifest.json", summary)
+    return summary
 
-    raw_dir = resolve_path(dataset_cfg["raw_dir"])
-    train_df, test_df = load_train_test_datasets(
-        raw_dir=raw_dir,
-        train_filename=dataset_cfg["train_file"],
-        test_filename=dataset_cfg["test_file"],
-    )
 
-    feature_mapping = build_default_feature_mapping()
-    validate_feature_mapping(feature_mapping, train_df, test_df)
+def read_partition(split_path: Path, name: str):
+    path = split_path / name
+    items = [pd.read_csv(path / f"{prefix}_{name}.csv", index_col="row_id")
+             for prefix in ("X", "Y", "W", "metadata")]
+    if not items[0].index.is_unique or not all(item.index.equals(items[0].index) for item in items):
+        raise ValueError(f"Unaligned row IDs in {path}")
+    if read_json(split_path / "manifest.json")["partitions"][name]["row_id_fingerprint"] != fingerprint(items[0].index.tolist()):
+        raise ValueError(f"Row IDs differ from manifest in {path}")
+    x, y, w, meta = items
+    return x, y.Y.to_numpy(), w, meta
 
-    mapping_path = resolve_path(outputs_cfg["feature_mapping_path"])
-    mapping_path.parent.mkdir(parents=True, exist_ok=True)
-    with mapping_path.open("w", encoding="utf-8") as f:
-        json.dump(feature_mapping, f, indent=2)
-    logger.info("Saved feature mapping to %s", mapping_path)
 
-    x_cols = [f["name"] for f in feature_mapping["X"]]
-    w_cols = [f["name"] for f in feature_mapping["W"]]
-
-    # Separate X, W, and metadata while preserving exact row alignment
-    x_train_df = train_df[x_cols].copy()
-    w_train_df = train_df[w_cols].copy()
-    meta_train_df = extract_metadata(train_df)
-
-    x_test_df = test_df[x_cols].copy()
-    w_test_df = test_df[w_cols].copy()
-    meta_test_df = extract_metadata(test_df)
-
-    train_dir = resolve_path(outputs_cfg["train_dir"])
-    test_dir = resolve_path(outputs_cfg["test_dir"])
-    processed_dir = resolve_path(outputs_cfg["processed_dir"])
-    train_dir.mkdir(parents=True, exist_ok=True)
-    test_dir.mkdir(parents=True, exist_ok=True)
-    processed_dir.mkdir(parents=True, exist_ok=True)
-
-    x_train_df.to_csv(train_dir / "X_train.csv", index=False)
-    w_train_df.to_csv(train_dir / "W_train.csv", index=False)
-    meta_train_df.to_csv(train_dir / "metadata_train.csv", index=False)
-
-    x_test_df.to_csv(test_dir / "X_test.csv", index=False)
-    w_test_df.to_csv(test_dir / "W_test.csv", index=False)
-    meta_test_df.to_csv(test_dir / "metadata_test.csv", index=False)
-    logger.info("Saved X/W/metadata CSVs to %s and %s", train_dir, test_dir)
-
-    # Fit preprocessor ONLY on training data
-    preprocessor = TabularPreprocessor(
-        feature_mapping=feature_mapping,
-        numerical_scaler=prep_cfg["numerical_scaler"],
-        log1p_skewed_features=prep_cfg["log1p_skewed_features"],
-        skewness_threshold=prep_cfg["skewness_threshold"],
-        rate_features=cfg.get("rate_features", []),
-        clip_rates_to_unit_interval=prep_cfg["clip_rates_to_unit_interval"],
-    )
-    preprocessor.fit(x_train_df, w_train_df)
-    preprocessor.save(resolve_path(outputs_cfg["preprocessor_path"]))
-
-    x_train_arr = preprocessor.transform_X(x_train_df)
-    w_train_arr = preprocessor.transform_W(w_train_df)
-    x_test_arr = preprocessor.transform_X(x_test_df)
-    w_test_arr = preprocessor.transform_W(w_test_df)
-
-    # Validate transformed arrays
-    for name, arr in [
-        ("X_train", x_train_arr),
-        ("W_train", w_train_arr),
-        ("X_test", x_test_arr),
-        ("W_test", w_test_arr),
-    ]:
-        if not np.all(np.isfinite(arr)):
-            raise ValueError(f"Non-finite values found in transformed {name} array.")
-
-    np.save(processed_dir / "X_train.npy", x_train_arr)
-    np.save(processed_dir / "W_train.npy", w_train_arr)
-    np.save(processed_dir / "X_test.npy", x_test_arr)
-    np.save(processed_dir / "W_test.npy", w_test_arr)
-
-    report = {
-        "train_summary": summarize_dataset(train_df),
-        "test_summary": summarize_dataset(test_df),
-        "preprocessing": preprocessor.get_metadata(),
-        "train_descriptive_stats": compute_descriptive_stats(train_df, x_cols + w_cols),
-    }
-    save_preprocessing_metadata(report, resolve_path(outputs_cfg["preprocessing_metadata_path"]))
-    logger.info("Data pipeline completed and validated successfully.")
-    return report
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--experiment", choices=["phase2"], default="phase2")
+    parser.add_argument("--config", default="configs/data.yaml")
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args()
+    run_data_pipeline(args.config, resume=args.resume)
 
 
 if __name__ == "__main__":
-    run_data_pipeline()
+    main()

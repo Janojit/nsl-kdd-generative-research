@@ -1,0 +1,205 @@
+{
+  "version": "phase2",
+  "cost_basis": "Inexpensive and expensive designations are research assumptions.",
+  "X": [
+    {
+      "name": "duration",
+      "type": "numerical"
+    },
+    {
+      "name": "protocol_type",
+      "type": "categorical"
+    },
+    {
+      "name": "land",
+      "type": "binary"
+    },
+    {
+      "name": "wrong_fragment",
+      "type": "numerical"
+    },
+    {
+      "name": "urgent",
+      "type": "numerical"
+    }
+  ],
+  "W": [
+    {
+      "name": "hot",
+      "type": "numerical",
+      "domain": "count"
+    },
+    {
+      "name": "num_failed_logins",
+      "type": "numerical",
+      "domain": "count"
+    },
+    {
+      "name": "logged_in",
+      "type": "binary",
+      "domain": "binary"
+    },
+    {
+      "name": "num_compromised",
+      "type": "numerical",
+      "domain": "count"
+    },
+    {
+      "name": "root_shell",
+      "type": "binary",
+      "domain": "binary"
+    },
+    {
+      "name": "su_attempted",
+      "type": "numerical",
+      "domain": "ordinal_0_2"
+    },
+    {
+      "name": "num_root",
+      "type": "numerical",
+      "domain": "count"
+    },
+    {
+      "name": "num_file_creations",
+      "type": "numerical",
+      "domain": "count"
+    },
+    {
+      "name": "num_shells",
+      "type": "numerical",
+      "domain": "count"
+    },
+    {
+      "name": "num_access_files",
+      "type": "numerical",
+      "domain": "count"
+    },
+    {
+      "name": "num_outbound_cmds",
+      "type": "numerical",
+      "domain": "count"
+    },
+    {
+      "name": "is_host_login",
+      "type": "binary",
+      "domain": "binary"
+    },
+    {
+      "name": "is_guest_login",
+      "type": "binary",
+      "domain": "binary"
+    },
+    {
+      "name": "count",
+      "type": "numerical",
+      "domain": "count"
+    },
+    {
+      "name": "srv_count",
+      "type": "numerical",
+      "domain": "count"
+    },
+    {
+      "name": "serror_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "srv_serror_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "rerror_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "srv_rerror_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "same_srv_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "diff_srv_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "srv_diff_host_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "dst_host_count",
+      "type": "numerical",
+      "domain": "count"
+    },
+    {
+      "name": "dst_host_srv_count",
+      "type": "numerical",
+      "domain": "count"
+    },
+    {
+      "name": "dst_host_same_srv_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "dst_host_diff_srv_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "dst_host_same_src_port_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "dst_host_srv_diff_host_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "dst_host_serror_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "dst_host_srv_serror_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "dst_host_rerror_rate",
+      "type": "numerical",
+      "domain": "rate"
+    },
+    {
+      "name": "dst_host_srv_rerror_rate",
+      "type": "numerical",
+      "domain": "rate"
+    }
+  ],
+  "Y": {
+    "normal": 0,
+    "attack": 1
+  },
+  "excluded": [
+    "service",
+    "flag",
+    "src_bytes",
+    "dst_bytes"
+  ],
+  "metadata": [
+    "attack_subtype",
+    "difficulty_level",
+    "source_file",
+    "source_row",
+    "row_id"
+  ]
+}
